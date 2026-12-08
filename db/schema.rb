@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_05_005000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_08_090000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
   enable_extension "pgcrypto"
@@ -762,6 +762,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_05_005000) do
     t.index ["import_locked"], name: "index_entries_on_import_locked_true", where: "(import_locked = true)"
     t.index ["parent_entry_id"], name: "index_entries_on_parent_entry_id"
     t.index ["reconciled_by_statement_id"], name: "index_entries_on_reconciled_by_statement", where: "(reconciled_by_statement_id IS NOT NULL)"
+    t.index ["updated_at"], name: "index_entries_on_updated_at"
     t.index ["user_modified"], name: "index_entries_on_user_modified_true", where: "(user_modified = true)"
     t.check_constraint "reconciled_by_statement_id IS NULL OR reconciled_at IS NOT NULL", name: "chk_entries_reconciled_at_present_when_statement_set"
     t.check_constraint "reconciled_status::text = ANY (ARRAY['unreconciled'::character varying::text, 'cleared'::character varying::text, 'reconciled'::character varying::text])", name: "chk_entries_reconciled_status"
@@ -1815,6 +1816,29 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_05_005000) do
     t.datetime "updated_at", null: false
     t.index ["family_id"], name: "index_lunchflow_items_on_family_id"
     t.index ["status"], name: "index_lunchflow_items_on_status"
+  end
+
+  create_table "mcp_audits", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
+    t.jsonb "after_values", null: false
+    t.jsonb "before_values", null: false
+    t.datetime "created_at", null: false
+    t.uuid "family_id", null: false
+    t.string "tool", null: false
+    t.datetime "updated_at", null: false
+    t.uuid "user_id"
+    t.index ["family_id", "created_at"], name: "index_mcp_audits_on_family_id_and_created_at"
+    t.index ["family_id"], name: "index_mcp_audits_on_family_id"
+    t.index ["user_id"], name: "index_mcp_audits_on_user_id"
+  end
+
+  create_table "mcp_transaction_deletions", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
+    t.uuid "account_id", null: false
+    t.datetime "created_at", null: false
+    t.uuid "family_id", null: false
+    t.uuid "transaction_id", null: false
+    t.index ["account_id"], name: "index_mcp_transaction_deletions_on_account_id"
+    t.index ["family_id", "created_at"], name: "index_mcp_deletions_on_family_and_created_at"
+    t.index ["family_id"], name: "index_mcp_transaction_deletions_on_family_id"
   end
 
   create_table "merchants", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
@@ -3093,6 +3117,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_05_005000) do
     t.index ["kind"], name: "index_transactions_on_kind"
     t.index ["merchant_id"], name: "index_transactions_on_merchant_id"
     t.index ["transfer_id"], name: "index_transactions_on_transfer_id"
+    t.index ["updated_at"], name: "index_transactions_on_updated_at"
   end
 
   create_table "transfers", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
@@ -3469,6 +3494,10 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_05_005000) do
   add_foreign_key "lunchflow_accounts", "lunchflow_items"
   add_foreign_key "lunchflow_items", "families"
   add_foreign_key "merchants", "families"
+  add_foreign_key "mcp_audits", "families", on_delete: :cascade
+  add_foreign_key "mcp_audits", "users", on_delete: :nullify
+  add_foreign_key "mcp_transaction_deletions", "accounts", on_delete: :cascade
+  add_foreign_key "mcp_transaction_deletions", "families", on_delete: :cascade
   add_foreign_key "mercury_accounts", "mercury_items"
   add_foreign_key "mercury_items", "families"
   add_foreign_key "messages", "chats"

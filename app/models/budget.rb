@@ -3,7 +3,7 @@ class Budget < ApplicationRecord
 
   PARAM_DATE_FORMAT = "%b-%Y"
 
-  attr_accessor :current_user
+  attr_accessor :current_user, :actuals_through
 
   # Overrides the account scope `income_statement` would otherwise infer.
   # Budget::RolloverCalculator sets it on the household chain: the carry it
@@ -135,7 +135,7 @@ class Budget < ApplicationRecord
   end
 
   def period
-    Period.custom(start_date: start_date, end_date: end_date)
+    Period.custom(start_date: start_date, end_date: [ end_date, actuals_through ].compact.min)
   end
 
   def to_param

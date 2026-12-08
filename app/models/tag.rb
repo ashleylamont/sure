@@ -20,6 +20,8 @@ class Tag < ApplicationRecord
   validates :name, exclusion: { in: [ UNTAGGED_FILTER_VALUE ] }
   validates :color, format: { with: /\A#[0-9A-Fa-f]{6}\z/ }, allow_nil: true
 
+  before_destroy :touch_tagged_transactions, prepend: true
+
   scope :alphabetically, -> { order(:name, :id) }
 
   class << self
@@ -69,6 +71,7 @@ class Tag < ApplicationRecord
       # A savepoint, so a unique-index error leaves an enclosing transaction usable.
       transaction(requires_new: true) do
         if replacement
+          touch_tagged_transactions
           move_taggings_to(replacement)
           # Properties counting this tag's transactions as costs follow them.
           Property.where(cost_tag_id: id).update_all cost_tag_id: replacement.id
@@ -102,5 +105,9 @@ class Tag < ApplicationRecord
       # A loaded taggings association still lists the moved rows, and destroy!
       # would delete them by id.
       taggings.reset
+    end
+
+    def touch_tagged_transactions
+      transactions.touch_all
     end
 end

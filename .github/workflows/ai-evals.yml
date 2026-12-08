@@ -2,7 +2,7 @@ name: AI evals (recorded)
 
 # The free gate on every AI change: the eval datasets run
 # against recorded model answers, which catches parsing, coercion and mapping regressions. A
-# changed prompt can't be judged this way, since the model never saw it; the `ai-live` label
+# changed prompt can't be judged this way, since the model never saw it; the manually dispatched AI live workflow
 # runs the live evals for that.
 on:
   pull_request:

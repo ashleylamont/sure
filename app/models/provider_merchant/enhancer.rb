@@ -106,7 +106,7 @@ class ProviderMerchant::Enhancer
                           .where.not(id: target_merchant.id)
 
       duplicates.each do |duplicate|
-        @family.transactions.where(merchant_id: duplicate.id).update_all(merchant_id: target_merchant.id)
+        @family.transactions.where(merchant_id: duplicate.id).update_all(merchant_id: target_merchant.id, updated_at: Time.current)
       end.size
     end
 

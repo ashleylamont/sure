@@ -106,6 +106,7 @@ x-rails-env: &rails_env
   # External AI clients should connect via Pipelock (port 8889) for scanning.
   MCP_API_TOKEN: ${MCP_API_TOKEN:-}
   MCP_USER_EMAIL: ${MCP_USER_EMAIL:-}
+  MCP_API_SCOPES: ${MCP_API_SCOPES:-read_write}
   # Route outbound HTTPS through Pipelock for clients that respect HTTPS_PROXY.
   # This applies tunnel-level controls; encrypted HTTPS bodies are not inspected
   # unless you separately configure TLS interception and trust its CA.

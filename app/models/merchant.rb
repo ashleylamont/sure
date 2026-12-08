@@ -17,6 +17,8 @@ class Merchant < ApplicationRecord
     attachable.variant :small, resize_to_fill: [ 128, 128 ], convert: :webp, saver: { quality: 80 }, preprocessed: true
   end
 
+  before_destroy :clear_transaction_merchants, prepend: true
+
   validates :name, presence: true
   validates :name, exclusion: { in: [ NO_MERCHANT_FILTER_VALUE ] }
   validates :type, inclusion: { in: TYPES }
@@ -40,4 +42,9 @@ class Merchant < ApplicationRecord
   def filter_value
     persisted? ? name : NO_MERCHANT_FILTER_VALUE
   end
+
+  private
+    def clear_transaction_merchants
+      transactions.update_all(merchant_id: nil, updated_at: Time.current)
+    end
 end
