@@ -141,7 +141,7 @@ jobs:
           bin/rails db:schema:load
 
       # Only the free legs: Kilo's `kilo-auto/free` route, Jev on Zen and Cohere's OCR (skipped
-      # without its trial key). The paid routes in the same files stay with the `ai-live` label.
+      # without its trial key). The paid routes in the same files stay with the manually dispatched AI live workflow.
       - name: Transport tests, live
         env:
           AI_LIVE: "1"
