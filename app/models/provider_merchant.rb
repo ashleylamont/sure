@@ -106,7 +106,7 @@ class ProviderMerchant < Merchant
       Entry.mark_user_modified_for_transactions!(scope)
 
       # Update only this family's transactions to point to new merchant
-      scope.update_all(merchant_id: family_merchant.id)
+      scope.update_all(merchant_id: family_merchant.id, updated_at: Time.current)
       Rule.replace_merchant_references!(family, from: id, to: family_merchant.id)
 
       family_merchant
@@ -137,7 +137,7 @@ class ProviderMerchant < Merchant
     # (issue #1977). Must run before the merchant_id is nulled.
     Entry.mark_user_modified_for_transactions!(scope)
 
-    scope.update_all(merchant_id: nil)
+    scope.update_all(merchant_id: nil, updated_at: Time.current)
 
     # Track that this merchant was unlinked from this family
     association = FamilyMerchantAssociation.find_or_initialize_by(family: family, merchant: self)

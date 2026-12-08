@@ -40,6 +40,19 @@ class McpController < ApplicationController
     render json: { jsonrpc: "2.0", id: request_id, result: result }
   end
 
+  # MCP's Streamable HTTP transport also uses GET (SSE stream) and DELETE
+  # (session termination) on this endpoint. Sure serves neither, so answer
+  # 405 Method Not Allowed: an unrouted 404 makes clients treat the session
+  # as dropped. A supplied session id that is no longer in the cache is
+  # answered 404 instead, so the client knows to initialize a new session.
+  def method_not_allowed
+    session_id = mcp_request_header("Mcp-Session-Id").presence
+    return head :not_found if session_id && !valid_mcp_session?(session_id)
+
+    response.set_header("Allow", "POST")
+    head :method_not_allowed
+  end
+
   private
 
     def parse_request_body
@@ -83,16 +96,11 @@ class McpController < ApplicationController
     end
 
     def handle_tools_list
-      tools = Assistant.function_classes(mcp_user).map do |fn_class|
-        fn_instance = fn_class.new(mcp_user)
-        {
-          name: fn_instance.name,
-          description: fn_instance.description,
-          inputSchema: fn_instance.params_schema
-        }
-      end
+      { tools: mcp_tools.definitions }
+    end
 
-      { tools: tools }
+    def mcp_tools
+      @mcp_tools ||= Mcp::Tools.new(mcp_user, @mcp_scopes)
     end
 
     def handle_tools_call(request_id, params)
@@ -102,18 +110,18 @@ class McpController < ApplicationController
       # Scoped to the authenticated user so a tool hidden from tools/list is not
       # callable by guessing its name — a non-preview caller gets the same
       # "Unknown tool" response as for a name that does not exist.
-      fn_class = Assistant.function_classes(mcp_user).find { |fc| fc.name == name }
-
-      unless fn_class
+      unless mcp_tools.callable?(name)
         render_jsonrpc_error(request_id, -32602, "Unknown tool: #{name}")
         return nil
       end
 
-      fn = fn_class.new(mcp_user)
       Usage.capture("mcp_call_served_daily")
-      result = fn.call(arguments)
+      result = mcp_tools.call(name, arguments)
 
-      { content: [ { type: "text", text: result.to_json } ] }
+      tool_error = result.delete("tool_error") if result.is_a?(Hash)
+      envelope = { content: [ { type: "text", text: result.to_json } ] }
+      envelope[:isError] = true if tool_error
+      envelope
     rescue => e
       Rails.logger.error "MCP tools/call error: #{e.class}: #{e.message}"
 
@@ -136,8 +144,13 @@ class McpController < ApplicationController
 
     def authenticate_via_doorkeeper(token)
       access_token = Doorkeeper::AccessToken.by_token(token)
+      # Presenting a refreshed token proves the client received it, so the
+      # refresh token it replaced is retired, as doorkeeper_authorize! would.
+      access_token&.revoke_previous_refresh_token!
       return false unless access_token&.accessible?
-      return false unless access_token.scopes.include?(REQUIRED_SCOPE)
+      return false unless (access_token.scopes.to_a & Mcp::Tools::SCOPES).any?
+
+      @mcp_scopes = access_token.scopes.to_a
 
       user = User.find_by(id: access_token.resource_owner_id)
       return false unless user&.active?
@@ -154,12 +167,16 @@ class McpController < ApplicationController
         OpenSSL::Digest::SHA256.hexdigest(expected)
       )
 
-      user = User.find_by(email: ENV["MCP_USER_EMAIL"])
+      user = User.find_by_email_with_legacy_fallback(ENV["MCP_USER_EMAIL"])
 
-      unless user
-        Rails.logger.warn "[MCP] MCP_USER_EMAIL does not match any user — check environment configuration"
+      unless user&.active?
+        Rails.logger.warn "[MCP] MCP_USER_EMAIL does not match an active user — check environment configuration"
         return false
       end
+
+      @mcp_scopes = ENV.fetch("MCP_API_SCOPES", REQUIRED_SCOPE).split
+      return false if (@mcp_scopes & Mcp::Tools::SCOPES).empty?
+      return false if (@mcp_scopes - Mcp::Tools::SCOPES).any?
 
       setup_mcp_session(user)
       true
@@ -198,7 +215,7 @@ class McpController < ApplicationController
       session_id = mcp_request_header("Mcp-Session-Id").presence
       return true unless session_id
 
-      unless Rails.cache.read(mcp_session_cache_key(session_id)) == mcp_user.id
+      unless valid_mcp_session?(session_id)
         render_jsonrpc_error(request_id, -32600, t("mcp.errors.invalid_session_id"), status: :not_found)
         return false
       end
@@ -212,6 +229,10 @@ class McpController < ApplicationController
       return requested_version if SUPPORTED_PROTOCOL_VERSIONS.include?(requested_version)
 
       PROTOCOL_VERSION
+    end
+
+    def valid_mcp_session?(session_id)
+      Rails.cache.read(mcp_session_cache_key(session_id)) == mcp_user.id
     end
 
     def mcp_session_cache_key(session_id)

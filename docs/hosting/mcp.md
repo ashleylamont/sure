@@ -23,7 +23,7 @@ This is the best option for Claude.ai and other MCP clients that support OAuth. 
 - `/.well-known/oauth-authorization-server`
 - `POST /register` for dynamic client registration
 
-These endpoints let compatible MCP clients register a public OAuth client, redirect you back to Sure for sign-in, and receive a bearer token with the `read_write` scope.
+These endpoints let compatible MCP clients register a public OAuth client, redirect you back to Sure for sign-in, and receive a bearer token with the requested MCP scopes. Unless the client requests a narrower scope at registration, the legacy `read_write` scope is used.
 
 ### 2. Static bearer token via environment variables
 
@@ -35,6 +35,7 @@ Set these environment variables:
 |----------|-------------|---------|
 | `MCP_API_TOKEN` | Bearer token for authentication | `your-secret-token-here` |
 | `MCP_USER_EMAIL` | Email of the Sure user whose data the assistant can access | `user@example.com` |
+| `MCP_API_SCOPES` | Optional space-separated list of MCP scopes (defaults to legacy `read_write`) | `mcp:read transactions:categorise transactions:metadata` |
 
 Both variables are required for the legacy token flow. OAuth clients using the
 MCP discovery and dynamic registration endpoints do not need these variables.
@@ -52,7 +53,7 @@ openssl rand -base64 32
 
 ### Choosing the user for static-token auth
 
-The `MCP_USER_EMAIL` must match an existing Sure user's email address. The AI assistant will have access to all financial data for that user's family.
+The `MCP_USER_EMAIL` must match the email address of an existing, active Sure user. The AI assistant can access financial data according to that user's account permissions and the configured MCP scopes.
 
 > [!CAUTION]
 > The AI assistant can call the MCP tools available to the specified user. This includes reading financial data and write-capable tools such as statement import, goal/category/tag changes, transaction updates, and budget updates. Only set this for users you trust with your AI provider.
@@ -101,9 +102,9 @@ POST /mcp
 
 MCP supports OAuth authorization-code flow for clients such as Claude Code.
 Clients should discover the protected-resource metadata, register dynamically,
-request the advertised `read_write` scope, and send the resulting access token
-as a Bearer token. Dynamically registered clients are assigned this scope so
-their tokens can authenticate to MCP.
+request the desired advertised scope(s), and send the resulting access token
+as a Bearer token. The default for clients omitting scopes is legacy
+`read_write`; prefer the narrowly scoped reconciliation grants below.
 
 For self-hosted deployments or clients without OAuth support, requests may use
 the legacy `MCP_API_TOKEN` as a Bearer token:
@@ -133,7 +134,7 @@ sent as a notification doesn't run.
 
 ### Available Tools
 
-The MCP endpoint exposes the same tool registry used by Sure's built-in assistant. Clients should treat `tools/list` as the source of truth.
+The MCP endpoint exposes assistant tools and additional MCP-only reconciliation tools. Clients should treat `tools/list` as the source of truth: unavailable scopes and preview features are removed from both discovery and invocation.
 
 At the time of writing, `tools/list` includes:
 
@@ -155,7 +156,7 @@ At the time of writing, `tools/list` includes:
 | `update_transfer` | Switch a confirmed transfer into an investment or crypto account between an investment contribution (counted as spending) and a plain transfer, e.g. when a brokerage or crypto account only converts currency. Supports `dry_run` |
 | `create_tag` / `update_tag` | Manage tags |
 | `create_category` / `update_category` / `delete_category` | Manage categories: create, rename, recolor, move between parents, and delete (optionally moving transactions to a replacement) |
-| `update_transaction` | Edit a transaction's metadata (name, notes, category, merchant, tags) |
+| `update_transaction` | Edit a transaction's metadata (name, notes, category, merchant, tags, investment activity label) |
 | `get_transfer_match_candidates` | A transaction's current transfer (including a pending auto-match) or the transactions it could be matched with, as in the "Match transfer" dialog |
 | `match_transfer` | Match a transaction as a transfer with an existing counterpart, or create the counterpart in a target account (e.g. a manual loan). Supports `dry_run` |
 | `review_transfer` | Confirm or reject a pending auto-matched transfer |
@@ -164,8 +165,87 @@ At the time of writing, `tools/list` includes:
 | `preview_rule` | Match count and a sample of matching transactions for a saved rule or an unsaved definition, without changing anything |
 | `create_rule` / `update_rule` | Save a rule definition. Rules are always saved inactive, and changing an active rule's conditions or actions deactivates it. AI-backed actions are not available |
 | `apply_rule` | Activate a rule and apply it. Requires the `preview_token` from `preview_rule`, `create_rule` or `update_rule` (never `get_rules`; it expires after 30 minutes) and refuses if the rule or its matches have changed; keeps hand-set values unless `override_locked: true` |
-| `import_bank_statement` | Import bank statement data |
+| `import_bank_statement` | Import bank statement data. Idempotent per `pdf_import_id`: a repeated call returns the existing import with `already_imported: true` instead of extracting again, and returns an error if that import belongs to a different account |
 | `search_family_files` | Search documents uploaded through the import flow. Note this is the vector-store document index, not the Statement Vault — statements archived via `upload_account_statement` are not searchable through it |
+
+When their AI feature is available, both AI-backed tools run in a worker. If no
+worker polls that queue, or too many calls are already waiting, they answer
+`isError` with a "busy, try again" message; `import_bank_statement` says to call
+again with the same `pdf_import_id` when its extraction is still running.
+
+### Scoped reconciliation tools
+
+For a reconciliation-only agent, grant the following scopes instead of
+`read_write`. Scope strings on OAuth dynamic registration (`scope`) and
+`MCP_API_SCOPES` are space-separated. Writes imply the MCP read allowlist.
+The existing `read_write` scope remains unrestricted for compatibility;
+do not give it to an agent that only needs reconciliation.
+
+| Scope | Capability |
+|---|---|
+| `mcp:read` | Read accessible accounts, categories, merchants, tags, transactions, rules, transfer and budget previews |
+| `transactions:categorise` | Set, clear and bulk-update categories |
+| `transactions:metadata` | Set merchant, name, notes and tags |
+| `transfers:write` | Confirm a previewed pair of existing transactions |
+| `rules:write` | Save inactive category-only rules for review in Sure |
+| `budgets:write` | Apply previewed changes to existing budget allocations |
+
+For Luna, a conservative starting configuration is:
+
+```dotenv
+MCP_API_SCOPES="mcp:read transactions:categorise transactions:metadata"
+```
+
+The other three write scopes can be added later if needed. No narrow scope
+permits deleting or creating transactions, changing amounts, creating a
+transfer counterpart, or exposing the unrestricted legacy update tools.
+Account permissions and family-scoped IDs are still enforced.
+
+| Tool | Contract |
+|---|---|
+| `list_transactions` | Optional `uncategorised: true`, `updated_since` (inclusive ISO 8601), `start_date`, `end_date`, `page_size` (1–100), `cursor` or `page`. Returns transaction IDs, category/merchant/tag IDs, signed ledger amounts (positive outflow), currency, and microsecond `updated_at`. |
+| `update_transaction_category` | Required `transaction_id`, `category_id` (null clears), `expected_updated_at` from a recent list. |
+| `update_transaction_merchant` | Same contract, with `merchant_id` instead of category. |
+| `update_transaction_metadata` | Required transaction ID and expected timestamp; optional `name`, `notes` (null clears), `tags` (complete list of tag IDs; empty clears). |
+| `bulk_update_transaction_categories` | Up to 100 independent category updates. `dry_run` defaults to true. Atomic: any invalid, inaccessible or stale item aborts the entire request. |
+| `list_uncategorised_summary` | Counts and separate positive income/expense totals, grouped by merchant, account and currency. No conversion across currencies. |
+| `list_transaction_changes` | Coalesced current transaction state (`change: "upsert"`) plus deletion tombstones (`change: "deleted"`), from inclusive `since`, with cursor pagination. |
+| `preview_transfer_match` | Exactly two accessible, writable transaction IDs; validates new or pending matches and issues a signed confirmation token. |
+| `confirm_transfer_match` | Accepts only `preview_token` from a recent preview; rejects changes to either leg; never creates a counterpart. |
+| `preview_rule` / `create_rule` | Existing historical match-count/sample preview and inactive rule creation; narrow rule credentials can only create category actions. Activate in the Rules UI after review. |
+| `get_budget_pace` | Existing budget for `as_of` (ISO date, default today), actuals through that date, category rollover and remaining balances, uncategorised spend and elapsed/total days. |
+| `preview_budget_allocation_changes` | Existing budget month and `categories: [{category_id, amount}]`; reports current and proposed allocations, including affected parents. |
+| `update_budget_allocation` | Applies exactly the changes in a recent preview token, rejecting changed allocations. |
+
+For example, list the first 25 uncategorised transactions:
+
+```json
+{"uncategorised": true, "page_size": 25, "updated_since": "2026-12-01T00:00:00Z"}
+```
+
+Pass the returned `next_cursor` with the same filters to fetch the next page
+while `has_more` is true. Prefer cursors to page numbers if reconciling as
+you page, because categorising rows changes the result set. Pass the exact
+transaction timestamp back when updating, without dropping microseconds.
+
+Successful scoped mutations return before/after values and a durable
+`audit_id` (per item for bulk edits). Before/after snapshots and actor/family
+are stored in `mcp_audits` in the same database transaction as the change.
+Dry runs never persist audit rows. Transfer and budget preview tokens are
+bound to the user and expire after 30 minutes.
+
+The changes tool is a synchronization feed, not a complete historical event
+log: multiple updates to one live transaction coalesce into its latest state.
+Deletion tombstones begin when the migration is installed and cover normal
+Rails ledger deletion paths; direct database deletes are not captured.
+Keep a small overlapping `since` window and deduplicate by transaction ID
+and timestamp to account for concurrent commits. Refresh account access
+periodically; rows from accounts that are removed or become inaccessible
+are intentionally not exposed, including their tombstones.
+
+Budget previews require an existing budget; they do not bootstrap a month.
+Pace uses Sure's budget actuals and rollover calculator, not estimates
+computed by the assistant. Parent and inheriting-child rows are not additive.
 
 ### Preview Tools
 
@@ -270,7 +350,7 @@ The authorization-server metadata includes:
 - `authorization_endpoint`: `https://your-sure-instance/oauth/authorize`
 - `token_endpoint`: `https://your-sure-instance/oauth/token`
 - `registration_endpoint`: `https://your-sure-instance/register`
-- `scopes_supported`: `["read_write"]`
+- `scopes_supported`: `read_write` and the granular reconciliation scopes described above
 
 ### Call a Tool
 
@@ -328,7 +408,7 @@ This ensures the AI assistant can only access data for the intended user.
 
 ### Pipelock Security Scanning
 
-For production deployments, we recommend using [Pipelock](https://github.com/luckyPipewrench/pipelock) to scan MCP traffic for security threats.
+For production deployments, we recommend using [Pipelock](https://github.com/pipelab-org/pipelock) to scan MCP traffic for security threats.
 
 Pipelock provides:
 - **DLP scanning**: Detects secrets being exfiltrated through tool calls
@@ -364,7 +444,9 @@ For a production-ready setup with security scanning:
    curl -o pipelock.example.yaml https://raw.githubusercontent.com/we-promise/sure/main/pipelock.example.yaml
    ```
 
-2. **Set your MCP credentials in `.env`:**
+2. **Set a secret key and your MCP credentials in `.env`:**
+
+   The stack will not start without a `SECRET_KEY_BASE`. On a new install, set one as described in [Configure your environment](docker.md#step-3-required-configure-your-environment). An existing install keeps the key it already runs with; see [Upgrading an install that is already running](docker.md#upgrading-an-install-that-is-already-running-keep-your-secret_key_base). Then add your MCP credentials:
 
    ```bash
    MCP_API_TOKEN=your-secret-token
@@ -443,15 +525,16 @@ MCP does not depend on the in-app assistant. To use only your own agent, set the
 
 - The OAuth flow completed successfully and the client is sending the issued bearer token
 - The static token matches `MCP_API_TOKEN`
-- If you are using the static-token flow, `MCP_USER_EMAIL` matches an existing Sure user
+- If you are using the static-token flow, `MCP_USER_EMAIL` matches an existing, active Sure user
 
 ### Static token works, but the user still gets rejected
 
 **Symptom:** Requests return HTTP 401 even though the bearer token matches `MCP_API_TOKEN`
 
-**Fix:** The `MCP_USER_EMAIL` probably does not match an existing user. Check that:
+**Fix:** The `MCP_USER_EMAIL` probably does not match an existing, active user. Check that:
 - The email is correct
 - The user exists in the database
+- The user is active (deactivated users are rejected)
 - There are no typos or extra spaces
 
 ### Pipelock connection refused

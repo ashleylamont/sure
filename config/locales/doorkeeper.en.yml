@@ -19,6 +19,13 @@ en:
               not_match_configured: "doesn't match configured on the server."
 
   doorkeeper:
+    scopes:
+      "mcp:read": "Read accessible financial data through MCP"
+      "transactions:categorise": "Categorise transactions and read accessible financial data"
+      "transactions:metadata": "Edit transaction names, notes, merchants and tags"
+      "transfers:write": "Confirm existing transactions as internal transfers"
+      "rules:write": "Create inactive transaction categorisation rules"
+      "budgets:write": "Update approved budget allocations"
     applications:
       confirmations:
         destroy: 'Are you sure?'

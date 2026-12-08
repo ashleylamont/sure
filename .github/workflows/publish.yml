@@ -40,7 +40,7 @@ env:
   IMAGE_NAME: ${{ github.repository }}
   # Select the release channel and legacy alias through December; no date pin.
   COMPATIBILITY_CHANNEL: 'alpha'
-  COMPATIBILITY_VERSION: '0.7.7-alpha.5'
+  COMPATIBILITY_VERSION: '0.7.8-alpha.1'
 
 permissions:
   contents: write
@@ -48,10 +48,10 @@ permissions:
 
 jobs:
   prepare:
-    name: Resolve canonical release
-    # Forks publish only integration main; release automation belongs upstream.
+    # Forks build only integration main. Release automation belongs upstream.
     if: >-
       github.repository == 'we-promise/sure' || (github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.ref == 'main'))
+    name: Resolve canonical release
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -108,13 +108,14 @@ jobs:
           fi
           if [[ -n "$selected_tag" ]]; then
             version="${selected_tag#refs/tags/v}"
-            [[ "$version" =~ ^[2-9][0-9]{3}\.[1-9][0-9]?\.[1-9][0-9]?(-alpha)?$ ]] || exit 1
+            [[ "$version" =~ ^[2-9][0-9]{3}\.[1-9][0-9]?\.[1-9][0-9]?(-alpha|-rc\.(0|[1-9][0-9]*))?$ ]] || exit 1
             base="${version%%-*}"
             [[ "$(date -u -d "${base//./-}" +%Y.%-m.%-d)" == "$base" ]] || exit 1
           fi
           stable=false; alpha=false; compatibility=""
           [[ "$version" == *-* ]] || stable=true
-          [[ "$version" != *-alpha ]] || alpha=true
+          # Release candidates share alpha deployment/compatibility, not floating tags.
+          [[ "$version" != *-alpha && "$version" != *-rc.* ]] || alpha=true
           channel=stable
           [[ "$alpha" != true ]] || channel=alpha
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/* && "$version" == 2026.* && "$channel" == "$COMPATIBILITY_CHANNEL" ]]; then
@@ -137,7 +138,7 @@ jobs:
               echo "type=raw,value=$version"
               [[ -z "$compatibility" ]] || echo "type=raw,value=$compatibility"
               [[ "$stable" != true ]] || echo 'type=raw,value=stable'
-              [[ "$alpha" != true ]] || echo 'type=raw,value=latest'
+              [[ "$version" != *-alpha ]] || echo 'type=raw,value=latest'
             else
               echo "type=raw,value=sha-$(git rev-parse HEAD)"
               if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
@@ -145,6 +146,7 @@ jobs:
                 echo "type=raw,value=$version"
               fi
             fi
+            # A moving tag lets downstream Renovate compare fork image digests.
             if [[ "$GITHUB_REPOSITORY" != "we-promise/sure" && "$GITHUB_REF" == "refs/heads/main" ]]; then
               echo 'type=raw,value=main'
             fi
@@ -272,10 +274,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-        if: needs.prepare.outputs.release == 'true' && needs.prepare.outputs.compatibility_version != ''
+        if: github.repository == 'we-promise/sure' && needs.prepare.outputs.release == 'true' && needs.prepare.outputs.compatibility_version != ''
       - name: Create or verify compatibility tag
         id: compatibility
-        if: needs.prepare.outputs.release == 'true' && needs.prepare.outputs.compatibility_version != ''
+        if: github.repository == 'we-promise/sure' && needs.prepare.outputs.release == 'true' && needs.prepare.outputs.compatibility_version != ''
         env:
           COMPATIBILITY_VERSION: ${{ needs.prepare.outputs.compatibility_version }}
         shell: bash
@@ -363,8 +365,8 @@ jobs:
 
 
   deploy_demo:
-    name: Deploy alpha to Render demo
-    if: needs.prepare.outputs.release == 'true' && needs.prepare.outputs.alpha == 'true'
+    name: Deploy alpha or RC to Render demo
+    if: github.repository == 'we-promise/sure' && needs.prepare.outputs.release == 'true' && needs.prepare.outputs.alpha == 'true'
     needs: [prepare, merge]
 
     timeout-minutes: 15
@@ -464,7 +466,7 @@ jobs:
 
   deploy_app:
     name: Deploy stable to Render sure-app
-    if: needs.prepare.outputs.release == 'true' && needs.prepare.outputs.stable == 'true'
+    if: github.repository == 'we-promise/sure' && needs.prepare.outputs.release == 'true' && needs.prepare.outputs.stable == 'true'
     needs: [prepare, merge]
 
     timeout-minutes: 15
@@ -570,7 +572,7 @@ jobs:
   helm:
     name: Package Helm chart
     needs: [prepare, merge]
-    if: needs.prepare.outputs.release == 'true'
+    if: github.repository == 'we-promise/sure' && needs.prepare.outputs.release == 'true'
     uses: ./.github/workflows/helm-publish.yml
     with:
       chart_version: ${{ github.ref_name }}
@@ -582,20 +584,20 @@ jobs:
   mobile:
     name: Build Mobile Apps
     needs: [prepare, merge]
-    if: needs.prepare.outputs.release == 'true'
+    if: github.repository == 'we-promise/sure' && needs.prepare.outputs.release == 'true'
     uses: ./.github/workflows/flutter-build.yml
     secrets: inherit
 
   desktop:
     name: Build macOS Desktop App
     needs: [prepare, merge]
-    if: needs.prepare.outputs.release == 'true'
+    if: github.repository == 'we-promise/sure' && needs.prepare.outputs.release == 'true'
     uses: ./.github/workflows/desktop-release.yml
     secrets: inherit
 
   release:
     name: Create GitHub Release
-    if: needs.prepare.outputs.release == 'true'
+    if: github.repository == 'we-promise/sure' && needs.prepare.outputs.release == 'true'
     needs: [prepare, merge, mobile, desktop, helm]
     runs-on: ubuntu-latest
     timeout-minutes: 10
