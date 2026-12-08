@@ -1,6 +1,8 @@
 require "test_helper"
 
 class Mcp::ReconciliationTest < ActiveSupport::TestCase
+  include EntriesTestHelper
+
   setup do
     @user = users(:family_admin)
     @transaction = transactions(:one)
@@ -120,6 +122,62 @@ class Mcp::ReconciliationTest < ActiveSupport::TestCase
       assert result[:results].all? { |item| item[:audit_id].present? }
     end
     assert_nil @transaction.reload.category_id
+  end
+
+  test "queues immediate rules only for changed rows in a committed batch" do
+    unchanged = transactions(:transfer_out)
+    same = Mcp::Reconciliation.new(@user).snapshot(unchanged)
+    updates = [
+      { "transaction_id" => @transaction.id, "category_id" => nil, "expected_updated_at" => snapshot[:updated_at] },
+      { "transaction_id" => unchanged.id, "category_id" => same[:category_id], "expected_updated_at" => same[:updated_at] }
+    ]
+
+    Rule.expects(:apply_immediately_later).never
+    assert @tools.call("bulk_update_transaction_categories", "updates" => updates)[:success]
+    Rule.expects(:apply_immediately_later).once.with(@user.family, [ @transaction.id ])
+    assert @tools.call("bulk_update_transaction_categories", "updates" => updates, "dry_run" => false)[:success]
+  end
+
+  test "does not queue rules or retain audits if an enclosing transaction rolls back" do
+    Rule.expects(:apply_immediately_later).never
+    original = snapshot
+
+    assert_no_difference -> { Mcp::Audit.count } do
+      Transaction.transaction(requires_new: true) do
+        result = @tools.call("update_transaction_metadata", "transaction_id" => @transaction.id,
+          "name" => "Renamed charge", "expected_updated_at" => original[:updated_at])
+        assert result[:success], result.inspect
+        raise ActiveRecord::Rollback
+      end
+    end
+
+    assert_equal original[:name], @transaction.reload.entry.name
+  end
+
+  test "rejects categorizations on a matched inflow without blocking the outflow or notes" do
+    outflow = create_transaction(date: Date.current, account: accounts(:depository), amount: 500, kind: "investment_contribution").transaction
+    inflow = create_transaction(date: Date.current, account: accounts(:investment), amount: -500, kind: "funds_movement").transaction
+    Transfer.create!(inflow_transaction: inflow, outflow_transaction: outflow)
+    inflow.update!(kind: "standard")
+    service = Mcp::Reconciliation.new(@user)
+    category = categories(:subcategory)
+    inflow_update = { "transaction_id" => inflow.id, "expected_updated_at" => service.snapshot(inflow.reload)[:updated_at] }
+    outflow_update = { "transaction_id" => outflow.id, "category_id" => category.id,
+      "expected_updated_at" => service.snapshot(outflow.reload)[:updated_at] }
+
+    assert_no_difference -> { Mcp::Audit.count } do
+      result = @tools.call("update_transaction_category", inflow_update.merge("category_id" => category.id))
+      assert_equal "category_not_editable", result[:error]
+      result = @tools.call("bulk_update_transaction_categories", "dry_run" => false,
+        "updates" => [ outflow_update, inflow_update.merge("category_id" => nil) ])
+      assert_not result[:success]
+      assert_equal %w[batch_aborted category_not_editable], result[:results].map { |item| item[:error] }
+    end
+    assert_nil inflow.reload.category_id
+    assert @tools.call("update_transaction_category", outflow_update)[:success]
+    assert_equal category.id, outflow.reload.category_id
+    assert @tools.call("update_transaction_metadata", inflow_update.merge("notes" => "Contribution receipt"))[:success]
+    assert_equal "Contribution receipt", inflow.reload.entry.notes
   end
 
   test "does not accept a foreign category, amount changes or read-only account edits" do

@@ -105,6 +105,7 @@ class Mcp::Reconciliation
     end
 
     results = []
+    changed_ids = []
     success = false
     Transaction.transaction(requires_new: true) do
       txns = scope.where(id: ids).order("transactions.id").lock("FOR UPDATE OF transactions").index_by(&:id)
@@ -134,9 +135,13 @@ class Mcp::Reconciliation
         else
           apply!(txn, plan.fetch(:changes))
           after = snapshot(txn.reload)
+          changed_ids << txn.id if plan.fetch(:rule_input) != txn.entry.rule_input_snapshot(tag_ids: after[:tags])
           audit_id = Mcp::Audit.record!(user: @user, tool: tool, before: before, after: after)
           results << { transaction_id: txn.id, before: before, after: after, audit_id: audit_id }
         end
+      end
+      if changed_ids.any?
+        ActiveRecord.after_all_transactions_commit { Rule.apply_immediately_later(@family, changed_ids) }
       end
       success = true
     end
@@ -238,11 +243,15 @@ class Mcp::Reconciliation
       unless parse_timestamp(params["expected_updated_at"]) == parse_timestamp(before[:updated_at])
         raise Invalid.new("conflict", "Transaction changed; refresh it before retrying.")
       end
+      if changes.key?("category_id") && txn.category_set_on_transfer_outflow?
+        raise Invalid.new("category_not_editable", "Set the category on the transfer's outflow transaction.")
+      end
+      rule_input = entry.rule_input_snapshot(tag_ids: before[:tags])
       validate_changes!(changes, entry)
       txn.assign_attributes(changes.slice("category_id", "merchant_id"))
       raise Invalid.new("validation_failed", "Transaction is invalid.") unless txn.valid?
 
-      { transaction: txn, before: before, changes: changes.symbolize_keys }
+      { transaction: txn, before: before, changes: changes.symbolize_keys, rule_input: rule_input }
     end
 
     def validate_changes!(changes, entry)
