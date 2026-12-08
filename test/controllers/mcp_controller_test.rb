@@ -20,7 +20,7 @@ class McpControllerTest < ActionDispatch::IntegrationTest
     assert_equal "unauthorized", JSON.parse(response.body)["error"]
     assert response.headers["WWW-Authenticate"].present?, "Must include WWW-Authenticate header"
     assert_includes response.headers["WWW-Authenticate"], "oauth-protected-resource/mcp"
-    assert_includes response.headers["WWW-Authenticate"], "scope=\"read_write\""
+    assert_includes response.headers["WWW-Authenticate"], "scope=\"mcp:read\""
   end
 
   test "returns 401 with wrong token" do
@@ -438,8 +438,27 @@ class McpControllerTest < ActionDispatch::IntegrationTest
     assert_equal(-32602, JSON.parse(response.body)["error"]["code"])
   end
 
-  test "static credentials can be restricted to categorisation" do
+  test "an OAuth token without read consent cannot start an MCP session" do
+    app = Doorkeeper::Application.create!(name: "Scoped MCP client", redirect_uri: "https://example.com/callback",
+      confidential: false, scopes: "mcp:read rules:write")
+    token = Doorkeeper::AccessToken.create!(application: app, resource_owner_id: @user.id,
+      scopes: "rules:write", expires_in: 1.year)
+
+    post "/mcp", params: jsonrpc_request("initialize").to_json, headers: mcp_headers(token.token)
+
+    assert_response :unauthorized
+  end
+
+  test "static credentials without read consent cannot start an MCP session" do
     with_env_overrides("MCP_API_TOKEN" => @token, "MCP_USER_EMAIL" => @user.email, "MCP_API_SCOPES" => "transactions:categorise") do
+      post "/mcp", params: jsonrpc_request("initialize").to_json, headers: mcp_headers(@token)
+      assert_response :unauthorized
+    end
+  end
+
+  test "static credentials can be restricted to reading and categorisation" do
+    with_env_overrides("MCP_API_TOKEN" => @token, "MCP_USER_EMAIL" => @user.email,
+      "MCP_API_SCOPES" => "mcp:read transactions:categorise") do
       post "/mcp", params: jsonrpc_request("tools/list").to_json, headers: mcp_headers(@token)
       assert_response :ok
       names = JSON.parse(response.body)["result"]["tools"].map { |tool| tool["name"] }

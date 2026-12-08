@@ -21,7 +21,7 @@ en:
   doorkeeper:
     scopes:
       "mcp:read": "Read accessible financial data through MCP"
-      "transactions:categorise": "Categorise transactions and read accessible financial data"
+      "transactions:categorise": "Categorise transactions"
       "transactions:metadata": "Edit transaction names, notes, merchants and tags"
       "transfers:write": "Confirm existing transactions as internal transfers"
       "rules:write": "Create inactive transaction categorisation rules"

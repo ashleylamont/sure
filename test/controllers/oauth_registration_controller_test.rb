@@ -43,6 +43,15 @@ class OauthRegistrationControllerTest < ActionDispatch::IntegrationTest
     assert_not_includes app.scopes.to_a, "read_write"
   end
 
+  test "rejects write-only MCP registration because mutation receipts read financial data" do
+    assert_no_difference -> { Doorkeeper::Application.count } do
+      post "/register", params: { client_name: "Luna", redirect_uris: [ "https://example.com/callback" ],
+        scope: "rules:write" }.to_json, headers: { "CONTENT_TYPE" => "application/json" }
+      assert_response :bad_request
+      assert_equal "MCP write scopes require mcp:read", response.parsed_body["error_description"]
+    end
+  end
+
   test "rejects unsupported MCP scopes" do
     post "/register", params: { client_name: "Luna", redirect_uris: [ "https://example.com/callback" ], scope: "transactions:delete" }.to_json,
       headers: { "Content-Type" => "application/json" }

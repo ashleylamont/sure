@@ -45,6 +45,10 @@ class Mcp::Tools
     "update_budget_allocation" => [ "budgets:write", "Apply only the allocation changes approved in a current preview token.", schema({ preview_token: STRING }, [ :preview_token ]) ]
   }.freeze
 
+  def self.read_granted?(scopes)
+    scopes.include?(FULL_SCOPE) || scopes.include?(READ_SCOPE)
+  end
+
   def initialize(user, scopes)
     @user = user
     @scopes = scopes
@@ -120,6 +124,8 @@ class Mcp::Tools
     end
 
     def build_legacy_tools
+      return [] unless self.class.read_granted?(@scopes)
+
       classes = Assistant.function_classes(@user)
       classes = classes.reject { |klass| klass.name == "create_rule" } if @user.guest?
       return classes if @scopes.include?(FULL_SCOPE)
@@ -131,9 +137,11 @@ class Mcp::Tools
     end
 
     def permitted_definitions
+      return {} unless self.class.read_granted?(@scopes)
+
       DEFINITIONS.select do |_, (scope, _, _)|
         next false if scope == "budgets:write" && @user.guest?
-        @scopes.include?(FULL_SCOPE) || @scopes.include?(scope) || scope == READ_SCOPE
+        @scopes.include?(FULL_SCOPE) || @scopes.include?(scope)
       end
     end
 

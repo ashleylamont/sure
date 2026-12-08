@@ -177,7 +177,9 @@ again with the same `pdf_import_id` when its extraction is still running.
 
 For a reconciliation-only agent, grant the following scopes instead of
 `read_write`. Scope strings on OAuth dynamic registration (`scope`) and
-`MCP_API_SCOPES` are space-separated. Writes imply the MCP read allowlist.
+`MCP_API_SCOPES` are space-separated. Grant `mcp:read` explicitly for read
+tools, including previews. Pair each granular write scope with `mcp:read`
+because write previews and receipts can include existing financial data.
 The existing `read_write` scope remains unrestricted for compatibility;
 do not give it to an agent that only needs reconciliation.
 

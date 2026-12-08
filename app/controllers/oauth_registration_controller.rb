@@ -33,6 +33,11 @@ class OauthRegistrationController < ApplicationController
       return
     end
 
+    unless Mcp::Tools.read_granted?(scopes)
+      render json: { error: "invalid_client_metadata", error_description: "MCP write scopes require mcp:read" }, status: :bad_request
+      return
+    end
+
     app = Doorkeeper::Application.new(
       name: client_name,
       redirect_uri: redirect_uris.join("\n"),

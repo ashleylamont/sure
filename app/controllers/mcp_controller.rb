@@ -4,7 +4,7 @@ class McpController < ApplicationController
   PROTOCOL_VERSION = "2025-06-18"
   SUPPORTED_PROTOCOL_VERSIONS = [ "2025-03-26", PROTOCOL_VERSION ].freeze
   MCP_SESSION_TTL = 1.day
-  REQUIRED_SCOPE = "read_write"
+  DEFAULT_SCOPE = "read_write"
 
   # Skip session-based auth and CSRF — this is a token-authenticated API
   skip_authentication
@@ -148,7 +148,7 @@ class McpController < ApplicationController
       # refresh token it replaced is retired, as doorkeeper_authorize! would.
       access_token&.revoke_previous_refresh_token!
       return false unless access_token&.accessible?
-      return false unless (access_token.scopes.to_a & Mcp::Tools::SCOPES).any?
+      return false unless Mcp::Tools.read_granted?(access_token.scopes.to_a)
 
       @mcp_scopes = access_token.scopes.to_a
 
@@ -174,8 +174,8 @@ class McpController < ApplicationController
         return false
       end
 
-      @mcp_scopes = ENV.fetch("MCP_API_SCOPES", REQUIRED_SCOPE).split
-      return false if (@mcp_scopes & Mcp::Tools::SCOPES).empty?
+      @mcp_scopes = ENV.fetch("MCP_API_SCOPES", DEFAULT_SCOPE).split
+      return false unless Mcp::Tools.read_granted?(@mcp_scopes)
       return false if (@mcp_scopes - Mcp::Tools::SCOPES).any?
 
       setup_mcp_session(user)
@@ -246,7 +246,7 @@ class McpController < ApplicationController
     def render_mcp_unauthorized
       response.set_header(
         "WWW-Authenticate",
-        "Bearer resource_metadata=\"#{configured_base_url}/.well-known/oauth-protected-resource/mcp\", scope=\"#{REQUIRED_SCOPE}\""
+        "Bearer resource_metadata=\"#{configured_base_url}/.well-known/oauth-protected-resource/mcp\", scope=\"#{Mcp::Tools::READ_SCOPE}\""
       )
       render json: { error: "unauthorized" }, status: :unauthorized
     end
