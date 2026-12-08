@@ -52,8 +52,8 @@ class ReleaseWorkflowTest < ActiveSupport::TestCase
       assert_includes output, "compatibility_version=\n"
     end
     jobs = workflow.fetch("jobs")
-    assert_equal "needs.prepare.outputs.release == 'true' && needs.prepare.outputs.alpha == 'true'", jobs.fetch("deploy_demo").fetch("if")
-    assert_equal "needs.prepare.outputs.release == 'true' && needs.prepare.outputs.stable == 'true'", jobs.fetch("deploy_app").fetch("if")
+    assert_equal "github.repository == 'we-promise/sure' && needs.prepare.outputs.release == 'true' && needs.prepare.outputs.alpha == 'true'", jobs.fetch("deploy_demo").fetch("if")
+    assert_equal "github.repository == 'we-promise/sure' && needs.prepare.outputs.release == 'true' && needs.prepare.outputs.stable == 'true'", jobs.fetch("deploy_app").fetch("if")
     release = jobs.fetch("release").fetch("steps").find { |step| step["name"] == "Create GitHub Release" }
     assert_equal "${{ needs.prepare.outputs.stable != 'true' }}", release.fetch("with").fetch("prerelease")
   end
