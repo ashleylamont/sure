@@ -58,6 +58,16 @@ class Account::ProviderImportAdapter
       # the protection check (pending→booked bypass) and the auto-claim path below.
       incoming_pending = extra.is_a?(Hash) && Transaction.pending_extra?(extra.with_indifferent_access)
 
+      # An automatically excluded stale pending (see Entry.auto_exclude_stale_pending)
+      # that the provider now delivers as booked under the same id becomes a normal
+      # entry again. Entries the user excluded are never touched. An import_locked
+      # entry that is not user_modified keeps its pending flag below, so it stays
+      # excluded rather than being re-excluded on every sync.
+      if entry.persisted? && !incoming_pending && entry.auto_excluded_pending? &&
+          (entry.user_modified? || !entry.import_locked?)
+        entry.update!(excluded: false) # also drops the mark (Entry callback)
+      end
+
       # === PROTECTION CHECK: Skip entries that should not be overwritten ===
       # Check persisted Transaction entries for protection flags before making changes.
       # This prevents sync from overwriting user edits, CSV imports, or excluded entries.
@@ -258,7 +268,10 @@ class Account::ProviderImportAdapter
       auto_category = nil
       if Transaction::INTERNAL_MOVEMENT_LABELS.include?(detected_label)
         auto_kind = "funds_movement"
-      elsif detected_label == "Contribution"
+      elsif detected_label == "Contribution" && (account.investment? || account.crypto?)
+        # Some providers (SnapTrade for Wealthsimple cash accounts) label every
+        # deposit on a bank account CONTRIBUTION. There it is salary or another
+        # inflow, not money moving into an investment, so it keeps its own kind.
         auto_kind = "investment_contribution"
         auto_category = account.family.investment_contributions_category
       elsif account.accountable_type == "Loan" && entry.amount.negative?
@@ -285,7 +298,9 @@ class Account::ProviderImportAdapter
           entry.transaction.assign_attributes(kind: transfer ? transfer.kind_for_leg(entry.transaction) : auto_kind)
         end
 
-        if auto_category.present? && entry.transaction.category_id.blank?
+        # Only while the leg is a contribution: a matched transfer can make it
+        # a plain transfer above, which carries no category.
+        if auto_category.present? && entry.transaction.category_id.blank? && entry.transaction.kind == "investment_contribution"
           entry.transaction.assign_attributes(category: auto_category)
         end
       end
@@ -468,13 +483,26 @@ class Account::ProviderImportAdapter
           # Security::Resolver returns a different security instance for the same ticker)
           # Scope by account_provider_id to avoid cross-provider overwrites
           # Skip if ticker is blank to avoid matching NULL tickers
+          # External ids are unique per account, so a same-day row with an id of
+          # its own is another of the provider's positions, not this one under
+          # another security: only a row stored without an id (nil, or blank as
+          # the branch below stores a blank one) can match.
+          # The same ticker on another exchange can be a different company, so a
+          # known exchange has to agree with this one's, the same listing coming
+          # before one stored without an exchange. A row matches only when no
+          # other candidate is as good a match: two rows on the same exchange,
+          # or two without one, leave the holding unmatched.
           unless holding || security.ticker.blank?
             scope = account.holdings
               .joins("INNER JOIN securities AS ps ON ps.id = holdings.provider_security_id")
-              .where(date: date, currency: currency)
+              .where(date: date, currency: currency, external_id: [ nil, "" ])
               .where("ps.ticker = ?", security.ticker)
+            venues = Security.exchange_operating_mic_lookup_values(security.exchange_operating_mic)
+            scope = scope.where("COALESCE(ps.exchange_operating_mic, '') = '' OR UPPER(ps.exchange_operating_mic) IN (?)", venues) if venues.any?
             scope = scope.where(account_provider_id: account_provider_id) if account_provider_id.present?
-            holding = scope.first
+            first, second = scope.select("holdings.*, COALESCE(ps.exchange_operating_mic, '') AS provider_mic")
+                                 .order(Arel.sql("COALESCE(ps.exchange_operating_mic, '') = ''"), :id).limit(2).to_a
+            holding = first if first && (second.nil? || (venues.any? && first.provider_mic.present? && second.provider_mic.blank?))
           end
 
           # Fallback path 2: match by (security, date, currency) — and when provided,
@@ -495,7 +523,11 @@ class Account::ProviderImportAdapter
           end
         end
 
-        holding ||= account.holdings.new(
+        # Built outside account.holdings, as below: a record built there joins
+        # the account's holdings unsaved, and an import that fails after that
+        # (a collision, a validation) would leave the account unable to save.
+        holding ||= Holding.new(
+          account: account,
           security: security,
           date: date,
           currency: currency,
@@ -510,11 +542,8 @@ class Account::ProviderImportAdapter
         remapped_attrs[:account_provider_id] = account_provider_id if account_provider_id.present?
         holding = account.holdings.find_by(remapped_attrs)
 
-        holding ||= account.holdings.find_or_initialize_by(
-          security: security,
-          date: date,
-          currency: currency
-        )
+        holding ||= account.holdings.find_by(security: security, date: date, currency: currency) ||
+          Holding.new(account: account, security: security, date: date, currency: currency)
       end
 
       # Early cross-provider composite-key conflict guard: avoid attempting a write
@@ -559,12 +588,11 @@ class Account::ProviderImportAdapter
         external_id: external_id
       }
 
+      corrections = corrections_from(carried, provider_security_id: security.id)
+      attributes.merge!(corrections)
+
       # Only update security if not locked by user
-      if carried&.security_locked?
-        attributes[:security] = carried.security
-        attributes[:provider_security_id] = carried.provider_security_id || security.id
-        attributes[:security_locked] = true
-      elsif holding.new_record? || holding.security_replaceable_by_provider?
+      if !corrections.key?(:security) && (holding.new_record? || holding.security_replaceable_by_provider?)
         attributes[:security] = security
         # Track the provider's original security so reset_security_to_provider! works
         # Only set if not already set (preserves original if user remapped then unlocked)
@@ -572,10 +600,10 @@ class Account::ProviderImportAdapter
       end
 
       # Only update cost_basis if reconciliation says to
-      if carried&.cost_basis_locked?
-        attributes[:cost_basis] = carried.cost_basis
-        attributes[:cost_basis_source] = carried.cost_basis_source
-        attributes[:cost_basis_locked] = true
+      if corrections.key?(:cost_basis)
+        # A copy of the user's lock, not a new statement of theirs: released
+        # with it, and never an anchor the calculators roll forward from.
+        attributes[:cost_basis_carried] = true
       elsif reconciled[:should_update]
         attributes[:cost_basis] = reconciled[:cost_basis]
         attributes[:cost_basis_source] = reconciled[:cost_basis_source]
@@ -727,13 +755,16 @@ class Account::ProviderImportAdapter
         raise ArgumentError, "Entry with external_id '#{external_id}' already exists with different entryable type: #{entry.entryable_type}"
       end
 
-      # Always update Trade attributes (works for both new and existing records)
+      # Always update Trade attributes (works for both new and existing records),
+      # except a label the user set by editing the trade.
+      label = activity_label || (quantity > 0 ? "Buy" : "Sell")
+      label = entry.entryable.investment_activity_label if entry.user_modified? && entry.entryable.investment_activity_label.present?
       trade_attributes = {
         security: security,
         qty: quantity,
         price: price,
         currency: currency,
-        investment_activity_label: activity_label || (quantity > 0 ? "Buy" : "Sell")
+        investment_activity_label: label
       }
       trade_attributes[:exchange_rate] = exchange_rate unless exchange_rate.nil?
       trade_attributes[:fee] = fee unless fee.nil?
@@ -748,6 +779,15 @@ class Account::ProviderImportAdapter
       )
 
       entry.save!
+
+      # Coins arriving in a wallet are its deposits (GoalPledge.deposit_trade?).
+      # After commit, because a wallet writes the trade inside its own
+      # transaction. A re-imported trade is skipped by the reconciler once
+      # stamped.
+      if GoalPledge.deposit_trade?(entry) && account_linked_to_any_goal?
+        GoalPledge::Reconciler.run_after_commit(entry)
+      end
+
       entry
     end
   end
@@ -867,7 +907,7 @@ class Account::ProviderImportAdapter
   # @param currency [String] Currency code
   # @param source [String] Provider name (e.g., "simplefin")
   # @param date_window [Integer] Days to search around the posted date (default: 8)
-  # @return [Entry, nil] The pending entry or nil if not found
+  # @return [Entry, nil] The pending entry, or nil when none or several match
   def find_pending_transaction(date:, amount:, currency:, source:, date_window: 8)
     date = Date.parse(date.to_s) unless date.is_a?(Date)
 
@@ -887,9 +927,15 @@ class Account::ProviderImportAdapter
       .where(currency: currency)
       .where(date: (date - date_window.days)..date) # Pending must be ON or BEFORE posted date
       .where(Transaction.pending_sql("transactions"))
-      .order(date: :desc) # Prefer most recent pending transaction
+      .where(excluded: false)
+      .limit(2)
+      .to_a
 
-    candidates.first
+    # Amount, currency and date alone cannot tell two same-amount pendings apart,
+    # so only claim when the match is unambiguous (#2013). Otherwise the posted
+    # transaction is imported as a new entry and the pendings stay for the
+    # stale-pending cleanup.
+    candidates.size == 1 ? candidates.first : nil
   end
 
   # Finds a pending transaction using fuzzy amount matching for tip adjustments
@@ -1104,7 +1150,158 @@ class Account::ProviderImportAdapter
     }
   end
 
+  # Moves the user's corrections on a provider row that is about to be removed
+  # onto the row import_holding carries corrections from: the latest one of
+  # the same provider security on or before `date`. Returns that row, or nil
+  # when there is none or nothing to move.
+  def carry_corrections_back(from:, date:)
+    corrections = corrections_from(from, provider_security_id: from.provider_security_id || from.security_id)
+    return if corrections.empty?
+
+    target = previous_holding_for(security: from.provider_security || from.security, currency: from.currency,
+                                  date: date + 1, account_provider_id: from.account_provider_id)
+    return if target.nil?
+
+    if from.cost_basis_locked?
+      # Moving a retired row is not a new lock or a forward carry. Keep the
+      # user's original statement, and never replace an anchor with its copy.
+      if from.cost_basis_carried? && target.cost_basis_locked? && !target.cost_basis_carried?
+        corrections.except!(:cost_basis, :cost_basis_source, :cost_basis_locked)
+      else
+        # The snapshot cleanup migration also uses this method, before the
+        # lock timestamp column exists. Copy only the attributes it can see.
+        corrections.merge!(from.attributes.symbolize_keys.slice(:cost_basis_carried, *Holding::RELEASED_LOCK.keys))
+        unless from.cost_basis_carried?
+          corrections[:cost_basis_locked_qty] ||= from.qty
+          corrections[:cost_basis_locked_unit_cost] ||= from.cost_basis
+        end
+      end
+    end
+
+    # A remap onto a security the target's date already holds would break the
+    # unique (account, security, date, currency) index. The target folds into
+    # that row instead, as Holding#remap_security! merges a collision. Another
+    # provider's row is that provider's position and is never folded into: the
+    # target keeps its own security and the remap is dropped, which is logged.
+    collision = corrections.key?(:security) &&
+      account.holdings.where.not(id: target.id)
+        .find_by(security: corrections[:security], date: target.date, currency: target.currency)
+    return target.tap { |row| row.update!(corrections) } unless collision
+
+    if collision.account_provider_id.present? && collision.account_provider_id != target.account_provider_id
+      account_provider = from.account_provider
+      DebugLogEntry.capture(
+        category: "provider_sync",
+        level: "warn",
+        message: "Retired holding security remap was dropped because the chosen security is held by another provider",
+        source: self.class.name,
+        provider_key: account_provider&.provider_type&.delete_suffix("Account")&.underscore,
+        family: account.family,
+        account: account,
+        account_provider: account_provider,
+        metadata: {
+          retired_holding_id: from.id,
+          target_holding_id: target.id,
+          collision_holding_id: collision.id,
+          collision_account_provider_id: collision.account_provider_id,
+          provider_security_id: from.provider_security_id || from.security_id,
+          chosen_security_id: corrections[:security].id,
+          snapshot_date: target.date.iso8601,
+          currency: target.currency
+        }
+      )
+      return target.tap { |row| row.update!(corrections.except(:security, :provider_security_id, :security_locked)) }
+    end
+
+    target.assign_attributes(corrections.except(:security, :provider_security_id, :security_locked))
+    # A corrected figure from a different quantity does not cost newly
+    # reported units. Keep the underlying lock even if the blend is unknown.
+    if corrections.key?(:cost_basis) && target.qty != from.qty
+      target.cost_basis = if target.cost_basis_locked_qty && target.qty <= target.cost_basis_locked_qty
+        target.cost_basis_locked_unit_cost
+      end
+    end
+    merge_holding_into!(target, collision)
+  end
+
   private
+    # Folds `holding` into `existing`, a row of another security on the same
+    # date and currency: quantities and amounts add, and the provider
+    # tracking and the user's cost basis statement move across.
+    # Returns `existing`.
+    def merge_holding_into!(holding, existing)
+      merged_qty = existing.qty + holding.qty
+      merged_amount = existing.amount + holding.amount
+      merge_attrs = {
+        qty: merged_qty,
+        amount: merged_amount,
+        price: merged_qty.positive? ? merged_amount / merged_qty : 0,
+        security_locked: true
+      }.merge(merged_cost_basis_attrs(existing, holding, merged_qty).select { |attribute, _| existing.has_attribute?(attribute) })
+      merge_attrs[:external_id] = holding.external_id if existing.external_id.blank? && holding.external_id.present?
+      merge_attrs[:provider_security_id] = holding.provider_security_id || holding.security_id if existing.provider_security_id.blank?
+      merge_attrs[:account_provider_id] = holding.account_provider_id if existing.account_provider_id.blank? && holding.account_provider_id.present?
+
+      Holding.transaction(requires_new: true) do
+        holding.destroy!
+        existing.update!(merge_attrs)
+      end
+      existing
+    end
+
+    # A displayed basis describes the entire position. Its manual lock can
+    # still describe only some units, even when the displayed basis is nil.
+    def merged_cost_basis_attrs(existing, moved, merged_qty)
+      return {} unless merged_qty.positive?
+
+      held = [ existing, moved ].select { |row| row.qty.positive? }
+      blend = if held.all? { |row| row.known_cost_basis.present? }
+        held.sum { |row| row.known_cost_basis * row.qty } / held.sum(&:qty)
+      end
+
+      locks = held.filter_map do |row|
+        next unless row.cost_basis_locked? && !row.cost_basis_carried?
+
+        unit_cost = row.cost_basis_locked_unit_cost || row.cost_basis
+        qty = [ row.cost_basis_locked_qty || row.qty, row.qty ].min
+        next unless unit_cost && qty.positive?
+
+        { cost_basis_locked_qty: qty, cost_basis_locked_unit_cost: unit_cost, cost_basis_locked_at: row.attributes["cost_basis_locked_at"] }
+      end
+
+      if locks.empty?
+        return { cost_basis: blend, cost_basis_source: blend && held.first.cost_basis_source,
+                 cost_basis_locked: false, cost_basis_carried: false, **Holding::RELEASED_LOCK }
+      end
+
+      # As in Holding#remap_security!, two independent statements become a
+      # new lock at the merge. Only include units actually covered by either.
+      lock = if locks.one?
+        locks.first
+      else
+        qty = locks.sum { |attrs| attrs[:cost_basis_locked_qty] }
+        cost = locks.sum { |attrs| attrs[:cost_basis_locked_qty] * attrs[:cost_basis_locked_unit_cost] }
+        { cost_basis_locked_qty: qty, cost_basis_locked_unit_cost: cost / qty, cost_basis_locked_at: Time.current }
+      end
+      { cost_basis: blend, cost_basis_source: "manual", cost_basis_locked: true, cost_basis_carried: false, **lock }
+    end
+
+    # The user's corrections a row holds: a remapped security and a locked
+    # cost basis, as attributes for the row that takes them over.
+    def corrections_from(holding, provider_security_id:)
+      corrections = {}
+      if holding&.security_locked?
+        corrections[:security] = holding.security
+        corrections[:provider_security_id] = holding.provider_security_id || provider_security_id
+        corrections[:security_locked] = true
+      end
+      if holding&.cost_basis_locked?
+        corrections[:cost_basis] = holding.cost_basis
+        corrections[:cost_basis_source] = holding.cost_basis_source
+        corrections[:cost_basis_locked] = true
+      end
+      corrections
+    end
 
     # The latest earlier holding of the security the provider reports. A
     # remapped row records that security in provider_security_id; an
@@ -1156,7 +1353,7 @@ class Account::ProviderImportAdapter
     def account_linked_to_any_goal?
       return @account_linked_to_any_goal if defined?(@account_linked_to_any_goal)
 
-      @account_linked_to_any_goal = account.goal_accounts.exists?
+      @account_linked_to_any_goal = account.linked_to_goal?
     end
 
     # Writes provider-owned metadata onto the transaction.

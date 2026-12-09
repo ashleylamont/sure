@@ -24,7 +24,7 @@ RSpec.shared_context 'goal funding API' do
   let(:funding_plan) do
     record = family.goal_funding_plans.new(user: user)
     record.configure!(actor: user, attributes: { name: 'Payday reserves', backing_account_id: account.id, sample_entry_id: sample.id,
-      minimum_salary: '4000', maximum_salary: '4000', effective_on: family.local_date.next_day }, rules: [ { goal_id: goal.id, amount: '150' } ])
+      minimum_salary: '4000', maximum_salary: '4000', effective_on: family.local_date.next_day.iso8601 }, rules: [ { goal_id: goal.id, amount: '150' } ])
     record
   end
   let(:funding_run) do
