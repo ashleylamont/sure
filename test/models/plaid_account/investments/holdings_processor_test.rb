@@ -727,7 +727,9 @@ class PlaidAccount::Investments::HoldingsProcessorTest < ActiveSupport::TestCase
     other.set_manual_cost_basis!(30)
     other_lock = other.reload.cost_basis_locked_at
 
-    process_holdings("b" => [ msft, { "quantity" => 7, "institution_price_as_of" => snapshot_date.to_s } ])
+    assert_difference -> { DebugLogEntry.where(category: "provider_sync", provider_key: "plaid").count }, 1 do
+      process_holdings("b" => [ msft, { "quantity" => 7, "institution_price_as_of" => snapshot_date.to_s } ])
+    end
 
     other.reload
     assert_equal [ 3, 150, false, other_provider.id ], [ other.qty.to_i, other.amount.to_i, other.security_locked, other.account_provider_id ]
@@ -735,6 +737,20 @@ class PlaidAccount::Investments::HoldingsProcessorTest < ActiveSupport::TestCase
     assert_equal [ msft.id, 7 ], [ plaid_row.security_id, plaid_row.qty.to_i ]
     assert_equal [ 3, 30, other_lock ], [ other.cost_basis_locked_qty, other.cost_basis_locked_unit_cost, other.cost_basis_locked_at ]
     assert_equal [ 5, 42, locked_at ], [ plaid_row.cost_basis_locked_qty, plaid_row.cost_basis_locked_unit_cost, plaid_row.cost_basis_locked_at ]
+
+    diagnostic = DebugLogEntry.where(category: "provider_sync", provider_key: "plaid").sole
+    assert_equal [ "warn", "Account::ProviderImportAdapter", account.family, account, plaid ],
+                 [ diagnostic.level, diagnostic.source, diagnostic.family, diagnostic.account, diagnostic.account_provider ]
+    assert_equal({
+      "retired_holding_id" => retired.id,
+      "target_holding_id" => plaid_row.id,
+      "collision_holding_id" => other.id,
+      "collision_account_provider_id" => other_provider.id,
+      "provider_security_id" => msft.id,
+      "chosen_security_id" => chosen.id,
+      "snapshot_date" => snapshot_date.iso8601,
+      "currency" => "USD"
+    }, diagnostic.metadata)
   end
 
   test "of several retired rows, the latest correction wins" do

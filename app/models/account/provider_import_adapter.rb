@@ -1187,8 +1187,26 @@ class Account::ProviderImportAdapter
     return target.tap { |row| row.update!(corrections) } unless collision
 
     if collision.account_provider_id.present? && collision.account_provider_id != target.account_provider_id
-      Rails.logger.warn(
-        "ProviderImportAdapter: cross-provider remap collision for account=#{account.id} security=#{corrections[:security].id} date=#{target.date} currency=#{target.currency}; keeping existing id=#{collision.id}"
+      account_provider = from.account_provider
+      DebugLogEntry.capture(
+        category: "provider_sync",
+        level: "warn",
+        message: "Retired holding security remap was dropped because the chosen security is held by another provider",
+        source: self.class.name,
+        provider_key: account_provider&.provider_type&.delete_suffix("Account")&.underscore,
+        family: account.family,
+        account: account,
+        account_provider: account_provider,
+        metadata: {
+          retired_holding_id: from.id,
+          target_holding_id: target.id,
+          collision_holding_id: collision.id,
+          collision_account_provider_id: collision.account_provider_id,
+          provider_security_id: from.provider_security_id || from.security_id,
+          chosen_security_id: corrections[:security].id,
+          snapshot_date: target.date.iso8601,
+          currency: target.currency
+        }
       )
       return target.tap { |row| row.update!(corrections.except(:security, :provider_security_id, :security_locked)) }
     end
