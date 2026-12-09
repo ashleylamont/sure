@@ -27,14 +27,22 @@ class OauthRegistrationController < ApplicationController
       return
     end
 
+    scopes = body.fetch("scope", "read_write").to_s.split.uniq
+    if scopes.empty? || (scopes - Mcp::Tools::SCOPES).any?
+      render json: { error: "invalid_client_metadata", error_description: "Unsupported MCP scope" }, status: :bad_request
+      return
+    end
+
+    unless Mcp::Tools.read_granted?(scopes)
+      render json: { error: "invalid_client_metadata", error_description: "MCP write scopes require mcp:read" }, status: :bad_request
+      return
+    end
+
     app = Doorkeeper::Application.new(
       name: client_name,
       redirect_uri: redirect_uris.join("\n"),
       confidential: false,
-      # MCP requires the read_write scope. Without assigning it to the
-      # dynamically registered client, Doorkeeper falls back to the provider's
-      # default read scope and the token is rejected by McpController.
-      scopes: "read_write"
+      scopes: scopes.join(" ")
     )
 
     if app.save
@@ -42,6 +50,7 @@ class OauthRegistrationController < ApplicationController
         client_id: app.uid,
         client_name: app.name,
         redirect_uris: app.redirect_uri.split("\n"),
+        scope: app.scopes.to_s,
         grant_types: [ "authorization_code" ],
         token_endpoint_auth_method: "none"
       }, status: :created

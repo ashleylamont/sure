@@ -571,6 +571,7 @@ class Transaction < ApplicationRecord
     with_lock do
       existing = taggings.where(tag: tag)
       existing.exists? ? existing.destroy_all : taggings.create!(tag: tag)
+      touch
     end
     tags.reset
   end
@@ -877,7 +878,14 @@ class Transaction < ApplicationRecord
 
       retried = false
       begin
-        self.class.transaction(requires_new: true) { yield }
+        self.class.transaction(requires_new: true) do
+          # Tag-only edits must advance the version used by reconciliation,
+          # under the same row lock as categorisation and the tag picker.
+          self.class.where(id: id).lock.pick(:id)
+          result = yield
+          touch
+          result
+        end
       rescue ActiveRecord::RecordNotUnique => e
         raise if retried || !e.message.include?("index_taggings_unique")
 

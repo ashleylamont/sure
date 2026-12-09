@@ -20,7 +20,7 @@ class McpControllerTest < ActionDispatch::IntegrationTest
     assert_equal "unauthorized", JSON.parse(response.body)["error"]
     assert response.headers["WWW-Authenticate"].present?, "Must include WWW-Authenticate header"
     assert_includes response.headers["WWW-Authenticate"], "oauth-protected-resource/mcp"
-    assert_includes response.headers["WWW-Authenticate"], "scope=\"read_write\""
+    assert_includes response.headers["WWW-Authenticate"], "scope=\"mcp:read\""
   end
 
   test "returns 401 with wrong token" do
@@ -415,6 +415,59 @@ class McpControllerTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "granular OAuth credentials expose only authorized tools and enforce scopes at call time" do
+    app = Doorkeeper::Application.create!(name: "Reconciliation client", redirect_uri: "https://example.com/callback",
+      confidential: false, scopes: "mcp:read transactions:categorise")
+    token = Doorkeeper::AccessToken.create!(application: app, resource_owner_id: @user.id,
+      scopes: "mcp:read transactions:categorise", expires_in: 1.year)
+
+    post "/mcp", params: jsonrpc_request("tools/list").to_json, headers: mcp_headers(token.token)
+    assert_response :ok
+    names = JSON.parse(response.body)["result"]["tools"].map { |tool| tool["name"] }
+    assert_includes names, "list_transactions"
+    assert_includes names, "update_transaction_category"
+    assert_not_includes names, "update_transaction_metadata"
+    assert_not_includes names, "delete_transaction"
+    assert_not_includes names, "update_transaction"
+    assert_not_includes names, "match_transfer"
+    assert_not_includes names, "apply_rule"
+
+    post "/mcp", params: jsonrpc_request("tools/call", { name: "delete_transaction", arguments: {} }).to_json,
+      headers: mcp_headers(token.token)
+    assert_response :ok
+    assert_equal(-32602, JSON.parse(response.body)["error"]["code"])
+  end
+
+  test "an OAuth token without read consent cannot start an MCP session" do
+    app = Doorkeeper::Application.create!(name: "Scoped MCP client", redirect_uri: "https://example.com/callback",
+      confidential: false, scopes: "mcp:read rules:write")
+    token = Doorkeeper::AccessToken.create!(application: app, resource_owner_id: @user.id,
+      scopes: "rules:write", expires_in: 1.year)
+
+    post "/mcp", params: jsonrpc_request("initialize").to_json, headers: mcp_headers(token.token)
+
+    assert_response :unauthorized
+  end
+
+  test "static credentials without read consent cannot start an MCP session" do
+    with_env_overrides("MCP_API_TOKEN" => @token, "MCP_USER_EMAIL" => @user.email, "MCP_API_SCOPES" => "transactions:categorise") do
+      post "/mcp", params: jsonrpc_request("initialize").to_json, headers: mcp_headers(@token)
+      assert_response :unauthorized
+    end
+  end
+
+  test "static credentials can be restricted to reading and categorisation" do
+    with_env_overrides("MCP_API_TOKEN" => @token, "MCP_USER_EMAIL" => @user.email,
+      "MCP_API_SCOPES" => "mcp:read transactions:categorise") do
+      post "/mcp", params: jsonrpc_request("tools/list").to_json, headers: mcp_headers(@token)
+      assert_response :ok
+      names = JSON.parse(response.body)["result"]["tools"].map { |tool| tool["name"] }
+      assert_includes names, "bulk_update_transaction_categories"
+      assert_not_includes names, "create_transaction"
+      assert_not_includes names, "update_transaction_merchant"
+    end
+  end
+
   # -- tools/list --
 
   test "tools/list returns all assistant function tools" do
@@ -427,7 +480,7 @@ class McpControllerTest < ActionDispatch::IntegrationTest
       tools = body["result"]["tools"]
 
       assert_kind_of Array, tools
-      assert_equal Assistant.function_classes(@user).size, tools.size
+      assert_equal Mcp::Tools.new(@user, [ "read_write" ]).definitions.size, tools.size
 
       tool_names = tools.map { |t| t["name"] }
       assert_includes tool_names, "get_transactions"
@@ -460,7 +513,7 @@ class McpControllerTest < ActionDispatch::IntegrationTest
            headers: mcp_headers(@token)
 
       assert_response :ok
-      assert_equal Assistant.function_classes(@user).size,
+      assert_equal Mcp::Tools.new(@user, [ "read_write" ]).definitions.size,
                    JSON.parse(response.body)["result"]["tools"].size
 
       post "/mcp", params: jsonrpc_request("tools/call", { name: "get_accounts", arguments: {} }).to_json,
@@ -1002,7 +1055,7 @@ class McpControllerTest < ActionDispatch::IntegrationTest
   private
 
     def with_mcp_env(&block)
-      with_env_overrides("MCP_API_TOKEN" => @token, "MCP_USER_EMAIL" => @user.email, &block) # pipelock:ignore
+      with_env_overrides("MCP_API_TOKEN" => @token, "MCP_USER_EMAIL" => @user.email, "MCP_API_SCOPES" => "read_write", &block) # pipelock:ignore
     end
 
     def with_guest_mcp_env(&block)

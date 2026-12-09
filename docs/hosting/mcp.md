@@ -23,7 +23,7 @@ This is the best option for Claude.ai and other MCP clients that support OAuth. 
 - `/.well-known/oauth-authorization-server`
 - `POST /register` for dynamic client registration
 
-These endpoints let compatible MCP clients register a public OAuth client, redirect you back to Sure for sign-in, and receive a bearer token with the `read_write` scope.
+These endpoints let compatible MCP clients register a public OAuth client, redirect you back to Sure for sign-in, and receive a bearer token with the requested MCP scopes. Unless the client requests a narrower scope at registration, the legacy `read_write` scope is used.
 
 ### 2. Static bearer token via environment variables
 
@@ -35,6 +35,7 @@ Set these environment variables:
 |----------|-------------|---------|
 | `MCP_API_TOKEN` | Bearer token for authentication | `your-secret-token-here` |
 | `MCP_USER_EMAIL` | Email of the Sure user whose data the assistant can access | `user@example.com` |
+| `MCP_API_SCOPES` | Optional space-separated list of MCP scopes (defaults to legacy `read_write`) | `mcp:read transactions:categorise transactions:metadata` |
 
 Both variables are required for the legacy token flow. OAuth clients using the
 MCP discovery and dynamic registration endpoints do not need these variables.
@@ -52,7 +53,7 @@ openssl rand -base64 32
 
 ### Choosing the user for static-token auth
 
-The `MCP_USER_EMAIL` must match the email address of an existing, active Sure user. The AI assistant will have access to all financial data for that user's family.
+The `MCP_USER_EMAIL` must match the email address of an existing, active Sure user. The AI assistant can access financial data according to that user's account permissions and the configured MCP scopes.
 
 > [!CAUTION]
 > The AI assistant can call the MCP tools available to the specified user. This includes reading financial data and write-capable tools such as statement import, goal/category/tag changes, transaction updates, and budget updates. Only set this for users you trust with your AI provider.
@@ -101,9 +102,9 @@ POST /mcp
 
 MCP supports OAuth authorization-code flow for clients such as Claude Code.
 Clients should discover the protected-resource metadata, register dynamically,
-request the advertised `read_write` scope, and send the resulting access token
-as a Bearer token. Dynamically registered clients are assigned this scope so
-their tokens can authenticate to MCP.
+request the desired advertised scope(s), and send the resulting access token
+as a Bearer token. The default for clients omitting scopes is legacy
+`read_write`; prefer the narrowly scoped reconciliation grants below.
 
 For self-hosted deployments or clients without OAuth support, requests may use
 the legacy `MCP_API_TOKEN` as a Bearer token:
@@ -133,7 +134,7 @@ sent as a notification doesn't run.
 
 ### Available Tools
 
-The MCP endpoint exposes the same tool registry used by Sure's built-in assistant. Clients should treat `tools/list` as the source of truth.
+The MCP endpoint exposes assistant tools and additional MCP-only reconciliation tools. Clients should treat `tools/list` as the source of truth: unavailable scopes and preview features are removed from both discovery and invocation.
 
 At the time of writing, `tools/list` includes:
 
@@ -171,6 +172,82 @@ When their AI feature is available, both AI-backed tools run in a worker. If no
 worker polls that queue, or too many calls are already waiting, they answer
 `isError` with a "busy, try again" message; `import_bank_statement` says to call
 again with the same `pdf_import_id` when its extraction is still running.
+
+### Scoped reconciliation tools
+
+For a reconciliation-only agent, grant the following scopes instead of
+`read_write`. Scope strings on OAuth dynamic registration (`scope`) and
+`MCP_API_SCOPES` are space-separated. Grant `mcp:read` explicitly for read
+tools, including previews. Pair each granular write scope with `mcp:read`
+because write previews and receipts can include existing financial data.
+The existing `read_write` scope remains unrestricted for compatibility;
+do not give it to an agent that only needs reconciliation.
+
+| Scope | Capability |
+|---|---|
+| `mcp:read` | Read accessible accounts, categories, merchants, tags, transactions, rules, transfer and budget previews |
+| `transactions:categorise` | Set, clear and bulk-update categories |
+| `transactions:metadata` | Set merchant, name, notes and tags |
+| `transfers:write` | Confirm a previewed pair of existing transactions |
+| `rules:write` | Save inactive category-only rules for review in Sure |
+| `budgets:write` | Apply previewed changes to existing budget allocations |
+
+For Luna, a conservative starting configuration is:
+
+```dotenv
+MCP_API_SCOPES="mcp:read transactions:categorise transactions:metadata"
+```
+
+The other three write scopes can be added later if needed. No narrow scope
+permits deleting or creating transactions, changing amounts, creating a
+transfer counterpart, or exposing the unrestricted legacy update tools.
+Account permissions and family-scoped IDs are still enforced.
+
+| Tool | Contract |
+|---|---|
+| `list_transactions` | Optional `uncategorised: true`, `updated_since` (inclusive ISO 8601), `start_date`, `end_date`, `page_size` (1–100), `cursor` or `page`. Returns transaction IDs, category/merchant/tag IDs, signed ledger amounts (positive outflow), currency, and microsecond `updated_at`. |
+| `update_transaction_category` | Required `transaction_id`, `category_id` (null clears), `expected_updated_at` from a recent list. |
+| `update_transaction_merchant` | Same contract, with `merchant_id` instead of category. |
+| `update_transaction_metadata` | Required transaction ID and expected timestamp; optional `name`, `notes` (null clears), `tags` (complete list of tag IDs; empty clears). |
+| `bulk_update_transaction_categories` | Up to 100 independent category updates. `dry_run` defaults to true. Atomic: any invalid, inaccessible or stale item aborts the entire request. |
+| `list_uncategorised_summary` | Counts and separate positive income/expense totals, grouped by merchant, account and currency. No conversion across currencies. |
+| `list_transaction_changes` | Coalesced current transaction state (`change: "upsert"`) plus deletion tombstones (`change: "deleted"`), from inclusive `since`, with cursor pagination. |
+| `preview_transfer_match` | Exactly two accessible, writable transaction IDs; validates new or pending matches and issues a signed confirmation token. |
+| `confirm_transfer_match` | Accepts only `preview_token` from a recent preview; rejects changes to either leg; never creates a counterpart. |
+| `preview_rule` / `create_rule` | Existing historical match-count/sample preview and inactive rule creation; narrow rule credentials can only create category actions. Activate in the Rules UI after review. |
+| `get_budget_pace` | Existing budget for `as_of` (ISO date, default today), actuals through that date, category rollover and remaining balances, uncategorised spend and elapsed/total days. |
+| `preview_budget_allocation_changes` | Existing budget month and `categories: [{category_id, amount}]`; reports current and proposed allocations, including affected parents. |
+| `update_budget_allocation` | Applies exactly the changes in a recent preview token, rejecting changed allocations. |
+
+For example, list the first 25 uncategorised transactions:
+
+```json
+{"uncategorised": true, "page_size": 25, "updated_since": "2026-12-01T00:00:00Z"}
+```
+
+Pass the returned `next_cursor` with the same filters to fetch the next page
+while `has_more` is true. Prefer cursors to page numbers if reconciling as
+you page, because categorising rows changes the result set. Pass the exact
+transaction timestamp back when updating, without dropping microseconds.
+
+Successful scoped mutations return before/after values and a durable
+`audit_id` (per item for bulk edits). Before/after snapshots and actor/family
+are stored in `mcp_audits` in the same database transaction as the change.
+Dry runs never persist audit rows. Transfer and budget preview tokens are
+bound to the user and expire after 30 minutes.
+
+The changes tool is a synchronization feed, not a complete historical event
+log: multiple updates to one live transaction coalesce into its latest state.
+Deletion tombstones begin when the migration is installed and cover normal
+Rails ledger deletion paths; direct database deletes are not captured.
+Keep a small overlapping `since` window and deduplicate by transaction ID
+and timestamp to account for concurrent commits. Refresh account access
+periodically; rows from accounts that are removed or become inaccessible
+are intentionally not exposed, including their tombstones.
+
+Budget previews require an existing budget; they do not bootstrap a month.
+Pace uses Sure's budget actuals and rollover calculator, not estimates
+computed by the assistant. Parent and inheriting-child rows are not additive.
 
 ### Preview Tools
 
@@ -275,7 +352,7 @@ The authorization-server metadata includes:
 - `authorization_endpoint`: `https://your-sure-instance/oauth/authorize`
 - `token_endpoint`: `https://your-sure-instance/oauth/token`
 - `registration_endpoint`: `https://your-sure-instance/register`
-- `scopes_supported`: `["read_write"]`
+- `scopes_supported`: `read_write` and the granular reconciliation scopes described above
 
 ### Call a Tool
 

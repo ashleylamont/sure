@@ -14,7 +14,7 @@ class OauthMetadataController < ApplicationController
     render json: {
       resource: resource_url,
       authorization_servers: [ base ],
-      scopes_supported: [ McpController::REQUIRED_SCOPE ],
+      scopes_supported: Mcp::Tools::SCOPES,
       bearer_methods_supported: [ "header" ]
     }
   end
@@ -28,7 +28,7 @@ class OauthMetadataController < ApplicationController
       response_types_supported: [ "code" ],
       grant_types_supported: [ "authorization_code" ],
       code_challenge_methods_supported: [ "S256" ],
-      scopes_supported: [ McpController::REQUIRED_SCOPE ]
+      scopes_supported: Mcp::Tools::SCOPES
     }
   end
 end

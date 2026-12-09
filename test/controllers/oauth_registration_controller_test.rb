@@ -32,6 +32,33 @@ class OauthRegistrationControllerTest < ActionDispatch::IntegrationTest
     assert_equal "read_write", app.scopes.to_s
   end
 
+  test "registers explicit MCP scopes without granting unrestricted writes" do
+    scopes = "mcp:read transactions:categorise"
+    post "/register", params: { client_name: "Luna", redirect_uris: [ "https://example.com/callback" ], scope: scopes }.to_json,
+      headers: { "Content-Type" => "application/json" }
+
+    assert_response :created
+    app = Doorkeeper::Application.find_by!(uid: JSON.parse(response.body)["client_id"])
+    assert_equal scopes, app.scopes.to_s
+    assert_not_includes app.scopes.to_a, "read_write"
+  end
+
+  test "rejects write-only MCP registration because mutation receipts read financial data" do
+    assert_no_difference -> { Doorkeeper::Application.count } do
+      post "/register", params: { client_name: "Luna", redirect_uris: [ "https://example.com/callback" ],
+        scope: "rules:write" }.to_json, headers: { "CONTENT_TYPE" => "application/json" }
+      assert_response :bad_request
+      assert_equal "MCP write scopes require mcp:read", response.parsed_body["error_description"]
+    end
+  end
+
+  test "rejects unsupported MCP scopes" do
+    post "/register", params: { client_name: "Luna", redirect_uris: [ "https://example.com/callback" ], scope: "transactions:delete" }.to_json,
+      headers: { "Content-Type" => "application/json" }
+
+    assert_response :bad_request
+  end
+
   test "returns error for invalid JSON body" do
     post "/register",
       params: "not json",

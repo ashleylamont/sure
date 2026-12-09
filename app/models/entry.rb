@@ -96,6 +96,7 @@ class Entry < ApplicationRecord
   }
 
   before_destroy :prevent_individual_child_deletion, if: :split_child?
+  before_destroy :record_mcp_transaction_deletion, if: :transaction?, prepend: true
   after_save :track_earliest_saved_date, if: :saved_change_to_date?
   after_save :invalidate_goal_funding_cash
   after_destroy :invalidate_goal_funding_cash
@@ -1101,6 +1102,12 @@ class Entry < ApplicationRecord
       if association(:entryable).loaded? && entryable.extra&.key?(AUTO_EXCLUDED_PENDING_KEY)
         entryable.extra = entryable.extra.except(AUTO_EXCLUDED_PENDING_KEY)
       end
+    end
+
+    def record_mcp_transaction_deletion
+      return unless persisted? && entryable_id.present?
+
+      Mcp::TransactionDeletion.create!(family_id: account.family_id, account_id: account_id, transaction_id: entryable_id)
     end
 
     # Takes FOR UPDATE on the transaction row, then on this entry (lock! also reloads both), always

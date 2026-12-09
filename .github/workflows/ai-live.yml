@@ -1,20 +1,21 @@
 name: AI live
 
-# What a maintainer runs by adding the `ai-live` label, with keys from repository secrets:
-# - the eval datasets against live models, with the accuracy posted as a PR comment: the gate
-#   for prompt changes;
-# - the transport tests' live mode (AI_LIVE=1), required before merging a transport change or a
-#   bump of an LLM client gem. A preset with no secret is skipped and listed.
-#
-# Triggered by pull_request, not pull_request_target, so a fork's code never runs with the
-# secrets: on a fork PR they're empty and every live step skips.
+# A maintainer dispatches this workflow from the default branch after reviewing
+# the exact PR commit. The live job uses repository secrets to run transport
+# tests and evaluate prompt changes on that approved commit.
 on:
-  pull_request:
-    types: [ labeled, synchronize ]
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: Pull request number
+        required: true
+        type: string
+      head_sha:
+        description: Full reviewed pull request head SHA
+        required: true
+        type: string
 
-permissions:
-  contents: read
-  pull-requests: write
+permissions: {}
 
 env:
   RAILS_ENV: test
@@ -22,14 +23,66 @@ env:
   REDIS_URL: redis://localhost:6379
   PLAID_CLIENT_ID: foo
   PLAID_SECRET: bar
-  HAS_OPENAI_KEY: ${{ secrets.OPENAI_ACCESS_TOKEN != '' }}
 
 jobs:
+  authorize:
+    name: Authorize the reviewed revision
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.revision.outputs.sha }}
+      pull_request: ${{ steps.revision.outputs.pull_request }}
+    steps:
+      - name: Verify administrator and exact PR revision
+        id: revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_PR: ${{ inputs.pull_request }}
+          APPROVED_SHA: ${{ inputs.head_sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          OWNER_ID: ${{ github.event.repository.owner.id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$REQUESTED_PR" =~ ^[1-9][0-9]*$ && "$APPROVED_SHA" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "::error::Provide a PR number and its full reviewed head SHA."
+            exit 1
+          fi
+
+          if [[ "$GITHUB_ACTOR_ID" != "$OWNER_ID" ]]; then
+            permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$GITHUB_ACTOR/permission" --jq '.permission')
+            if [[ "$permission" != admin ]]; then
+              echo "::error::A repository administrator must authorize the live tests."
+              exit 1
+            fi
+          fi
+
+          metadata=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$REQUESTED_PR" \
+            --jq '[.state, .head.sha, .head.repo.id, .base.ref, .base.repo.id] | @tsv')
+          IFS=$'\t' read -r state sha head_repo base_ref base_repo <<< "$metadata"
+          if ! [[ "$state" == open && "$sha" == "$APPROVED_SHA" &&
+            "$head_repo" == "$GITHUB_REPOSITORY_ID" &&
+            "$base_ref" == "$DEFAULT_BRANCH" && "$base_repo" == "$GITHUB_REPOSITORY_ID" ]]; then
+            echo "::error::The open PR must target the default branch from this repository at the reviewed SHA."
+            exit 1
+          fi
+
+          printf 'sha=%s\npull_request=%s\n' "$sha" "$REQUESTED_PR" >> "$GITHUB_OUTPUT"
+
   live:
     name: Live evals and transport tests
-    if: contains(github.event.pull_request.labels.*.name, 'ai-live')
+    needs: authorize
+    permissions:
+      contents: read
+      pull-requests: write
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      HAS_OPENAI_KEY: ${{ secrets.OPENAI_ACCESS_TOKEN != '' }}
 
     services:
       postgres:
@@ -54,6 +107,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
+          ref: ${{ needs.authorize.outputs.sha }}
           persist-credentials: false
 
       - name: Set up Ruby
@@ -98,9 +152,10 @@ jobs:
         if: steps.evals.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ needs.authorize.outputs.pull_request }}
+          APPROVED_SHA: ${{ needs.authorize.outputs.sha }}
         run: |
-          { echo "## AI live evals"; echo; echo '```'; cat tmp/ai-live-evals.md; echo '```'; } > tmp/ai-live-comment.md
+          { echo "## AI live evals"; echo; printf 'Approved commit: %s\n\n' "$APPROVED_SHA"; echo '```'; cat tmp/ai-live-evals.md; echo '```'; } > tmp/ai-live-comment.md
           gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file tmp/ai-live-comment.md
 
       # After the comment, so the results are posted either way.
