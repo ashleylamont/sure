@@ -1168,7 +1168,9 @@ class Account::ProviderImportAdapter
       if from.cost_basis_carried? && target.cost_basis_locked? && !target.cost_basis_carried?
         corrections.except!(:cost_basis, :cost_basis_source, :cost_basis_locked)
       else
-        corrections.merge!(from.slice(:cost_basis_carried, *Holding::RELEASED_LOCK.keys).symbolize_keys)
+        # The snapshot cleanup migration also uses this method, before the
+        # lock timestamp column exists. Copy only the attributes it can see.
+        corrections.merge!(from.attributes.symbolize_keys.slice(:cost_basis_carried, *Holding::RELEASED_LOCK.keys))
         unless from.cost_basis_carried?
           corrections[:cost_basis_locked_qty] ||= from.qty
           corrections[:cost_basis_locked_unit_cost] ||= from.cost_basis
@@ -1235,7 +1237,7 @@ class Account::ProviderImportAdapter
         amount: merged_amount,
         price: merged_qty.positive? ? merged_amount / merged_qty : 0,
         security_locked: true
-      }.merge(merged_cost_basis_attrs(existing, holding, merged_qty))
+      }.merge(merged_cost_basis_attrs(existing, holding, merged_qty).select { |attribute, _| existing.has_attribute?(attribute) })
       merge_attrs[:external_id] = holding.external_id if existing.external_id.blank? && holding.external_id.present?
       merge_attrs[:provider_security_id] = holding.provider_security_id || holding.security_id if existing.provider_security_id.blank?
       merge_attrs[:account_provider_id] = holding.account_provider_id if existing.account_provider_id.blank? && holding.account_provider_id.present?
@@ -1264,7 +1266,7 @@ class Account::ProviderImportAdapter
         qty = [ row.cost_basis_locked_qty || row.qty, row.qty ].min
         next unless unit_cost && qty.positive?
 
-        { cost_basis_locked_qty: qty, cost_basis_locked_unit_cost: unit_cost, cost_basis_locked_at: row.cost_basis_locked_at }
+        { cost_basis_locked_qty: qty, cost_basis_locked_unit_cost: unit_cost, cost_basis_locked_at: row.attributes["cost_basis_locked_at"] }
       end
 
       if locks.empty?
