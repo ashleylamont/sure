@@ -169,6 +169,56 @@ class RemovePlaidHoldingsAheadOfTheirSnapshotMigrationTest < ActiveSupport::Test
     assert_equal [ @snapshot_date, 42, true ], [ msft.date, msft.cost_basis.to_i, msft.cost_basis_locked ]
   end
 
+  test "a corrected row without an earlier target survives until the next sync" do
+    plaid_row(@aapl, @snapshot_date, 10)
+    stale = plaid_row(@msft, Date.current, 9)
+    chosen = Security.create!(ticker: "MSFT2", name: "Chosen", exchange_operating_mic: "XNAS", country_code: "US")
+    stale.remap_security!(chosen)
+    stale.reload.set_manual_cost_basis!(42)
+    locked_at = stale.reload.cost_basis_locked_at
+
+    assert_difference -> { @plaid_account.plaid_item.syncs.count }, 1 do
+      run_migration
+    end
+
+    assert_equal [ chosen.id, @msft.id, 42, true ], [ stale.reload.security_id, stale.provider_security_id, stale.cost_basis, stale.cost_basis_locked? ]
+    sync_holdings
+
+    assert_not Holding.exists?(stale.id)
+    current = @account.current_holdings.find_by!(security: chosen)
+    assert_equal [ @snapshot_date, 5, @msft.id, true, 42, 9, 42, locked_at ],
+                 [ current.date, current.qty, current.provider_security_id, current.security_locked?, current.cost_basis,
+                   current.cost_basis_locked_qty, current.cost_basis_locked_unit_cost, current.cost_basis_locked_at ]
+  end
+
+  test "corrections move and merge before the later lock timestamp column exists" do
+    direct = plaid_row(@aapl, @snapshot_date, 10)
+    direct_stale = plaid_row(@aapl, Date.current, 10)
+    direct_stale.set_manual_cost_basis!(30)
+
+    chosen = Security.create!(ticker: "MSFT2", name: "Chosen", exchange_operating_mic: "XNAS", country_code: "US")
+    stale = plaid_row(@msft, Date.current, 5)
+    stale.remap_security!(chosen)
+    stale.reload.set_manual_cost_basis!(42)
+    target = plaid_row(@msft, @snapshot_date, 5)
+    collision = @account.holdings.create!(security: chosen, date: @snapshot_date, qty: 3, price: 50, amount: 150, currency: "USD")
+
+    without_lock_timestamp do
+      run_migration
+
+      assert_not Holding.exists?(direct_stale.id)
+      assert_not Holding.exists?(stale.id)
+      assert_not Holding.exists?(target.id)
+      direct.reload
+      assert_equal [ 30, true, 10, 30 ], [ direct.cost_basis, direct.cost_basis_locked?, direct.cost_basis_locked_qty, direct.cost_basis_locked_unit_cost ]
+      collision.reload
+      assert_equal [ 8, true, false, 5, 42 ],
+                   [ collision.qty, collision.cost_basis_locked?, collision.cost_basis_carried?, collision.cost_basis_locked_qty, collision.cost_basis_locked_unit_cost ]
+      assert_nil collision.known_cost_basis
+      assert_equal @msft.id, collision.provider_security_id
+    end
+  end
+
   # Balances and the account's history were computed with the removed rows, so
   # an item that lost rows is synced again to rebuild them.
   test "a sync is scheduled for an item whose rows were removed" do
@@ -203,6 +253,23 @@ class RemovePlaidHoldingsAheadOfTheirSnapshotMigrationTest < ActiveSupport::Test
   end
 
   private
+    # The cleanup runs before the timestamp migration. Exercise that actual
+    # schema inside a rolled-back savepoint and restore the model's columns.
+    def without_lock_timestamp
+      connection = ActiveRecord::Base.connection
+      connection.transaction(requires_new: true) do
+        connection.remove_column(:holdings, :cost_basis_locked_at)
+        connection.clear_cache!
+        Holding.reset_column_information
+        assert_not Holding.column_names.include?("cost_basis_locked_at")
+        yield
+        raise ActiveRecord::Rollback
+      end
+    ensure
+      connection.clear_cache!
+      Holding.reset_column_information
+    end
+
     def plaid_row(security, date, qty)
       @account.holdings.create!(security: security, date: date, qty: qty, price: 50, amount: qty * 50,
                                 currency: "USD", account_provider_id: @plaid_provider.id)

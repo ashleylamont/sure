@@ -1162,6 +1162,22 @@ class Account::ProviderImportAdapter
                                   date: date + 1, account_provider_id: from.account_provider_id)
     return if target.nil?
 
+    if from.cost_basis_locked?
+      # Moving a retired row is not a new lock or a forward carry. Keep the
+      # user's original statement, and never replace an anchor with its copy.
+      if from.cost_basis_carried? && target.cost_basis_locked? && !target.cost_basis_carried?
+        corrections.except!(:cost_basis, :cost_basis_source, :cost_basis_locked)
+      else
+        # The snapshot cleanup migration also uses this method, before the
+        # lock timestamp column exists. Copy only the attributes it can see.
+        corrections.merge!(from.attributes.symbolize_keys.slice(:cost_basis_carried, *Holding::RELEASED_LOCK.keys))
+        unless from.cost_basis_carried?
+          corrections[:cost_basis_locked_qty] ||= from.qty
+          corrections[:cost_basis_locked_unit_cost] ||= from.cost_basis
+        end
+      end
+    end
+
     # A remap onto a security the target's date already holds would break the
     # unique (account, security, date, currency) index. The target folds into
     # that row instead, as Holding#remap_security! merges a collision. Another
@@ -1173,38 +1189,55 @@ class Account::ProviderImportAdapter
     return target.tap { |row| row.update!(corrections) } unless collision
 
     if collision.account_provider_id.present? && collision.account_provider_id != target.account_provider_id
-      Rails.logger.warn(
-        "ProviderImportAdapter: cross-provider remap collision for account=#{account.id} security=#{corrections[:security].id} date=#{target.date} currency=#{target.currency}; keeping existing id=#{collision.id}"
+      account_provider = from.account_provider
+      DebugLogEntry.capture(
+        category: "provider_sync",
+        level: "warn",
+        message: "Retired holding security remap was dropped because the chosen security is held by another provider",
+        source: self.class.name,
+        provider_key: account_provider&.provider_type&.delete_suffix("Account")&.underscore,
+        family: account.family,
+        account: account,
+        account_provider: account_provider,
+        metadata: {
+          retired_holding_id: from.id,
+          target_holding_id: target.id,
+          collision_holding_id: collision.id,
+          collision_account_provider_id: collision.account_provider_id,
+          provider_security_id: from.provider_security_id || from.security_id,
+          chosen_security_id: corrections[:security].id,
+          snapshot_date: target.date.iso8601,
+          currency: target.currency
+        }
       )
       return target.tap { |row| row.update!(corrections.except(:security, :provider_security_id, :security_locked)) }
     end
 
     target.assign_attributes(corrections.except(:security, :provider_security_id, :security_locked))
+    # A corrected figure from a different quantity does not cost newly
+    # reported units. Keep the underlying lock even if the blend is unknown.
+    if corrections.key?(:cost_basis) && target.qty != from.qty
+      target.cost_basis = if target.cost_basis_locked_qty && target.qty <= target.cost_basis_locked_qty
+        target.cost_basis_locked_unit_cost
+      end
+    end
     merge_holding_into!(target, collision)
   end
 
   private
     # Folds `holding` into `existing`, a row of another security on the same
-    # date and currency, with the arithmetic of Holding#remap_security!'s
-    # collision merge: quantities and amounts add, cost basis is the weighted
-    # average when both have one, and the provider tracking moves across.
+    # date and currency: quantities and amounts add, and the provider
+    # tracking and the user's cost basis statement move across.
     # Returns `existing`.
     def merge_holding_into!(holding, existing)
       merged_qty = existing.qty + holding.qty
       merged_amount = existing.amount + holding.amount
-      merged_cost_basis = if existing.cost_basis.present? && holding.cost_basis.present? && merged_qty.positive?
-        ((existing.cost_basis * existing.qty) + (holding.cost_basis * holding.qty)) / merged_qty
-      else
-        existing.cost_basis
-      end
-
       merge_attrs = {
         qty: merged_qty,
         amount: merged_amount,
         price: merged_qty.positive? ? merged_amount / merged_qty : 0,
-        cost_basis: merged_cost_basis,
         security_locked: true
-      }
+      }.merge(merged_cost_basis_attrs(existing, holding, merged_qty).select { |attribute, _| existing.has_attribute?(attribute) })
       merge_attrs[:external_id] = holding.external_id if existing.external_id.blank? && holding.external_id.present?
       merge_attrs[:provider_security_id] = holding.provider_security_id || holding.security_id if existing.provider_security_id.blank?
       merge_attrs[:account_provider_id] = holding.account_provider_id if existing.account_provider_id.blank? && holding.account_provider_id.present?
@@ -1214,6 +1247,43 @@ class Account::ProviderImportAdapter
         existing.update!(merge_attrs)
       end
       existing
+    end
+
+    # A displayed basis describes the entire position. Its manual lock can
+    # still describe only some units, even when the displayed basis is nil.
+    def merged_cost_basis_attrs(existing, moved, merged_qty)
+      return {} unless merged_qty.positive?
+
+      held = [ existing, moved ].select { |row| row.qty.positive? }
+      blend = if held.all? { |row| row.known_cost_basis.present? }
+        held.sum { |row| row.known_cost_basis * row.qty } / held.sum(&:qty)
+      end
+
+      locks = held.filter_map do |row|
+        next unless row.cost_basis_locked? && !row.cost_basis_carried?
+
+        unit_cost = row.cost_basis_locked_unit_cost || row.cost_basis
+        qty = [ row.cost_basis_locked_qty || row.qty, row.qty ].min
+        next unless unit_cost && qty.positive?
+
+        { cost_basis_locked_qty: qty, cost_basis_locked_unit_cost: unit_cost, cost_basis_locked_at: row.attributes["cost_basis_locked_at"] }
+      end
+
+      if locks.empty?
+        return { cost_basis: blend, cost_basis_source: blend && held.first.cost_basis_source,
+                 cost_basis_locked: false, cost_basis_carried: false, **Holding::RELEASED_LOCK }
+      end
+
+      # As in Holding#remap_security!, two independent statements become a
+      # new lock at the merge. Only include units actually covered by either.
+      lock = if locks.one?
+        locks.first
+      else
+        qty = locks.sum { |attrs| attrs[:cost_basis_locked_qty] }
+        cost = locks.sum { |attrs| attrs[:cost_basis_locked_qty] * attrs[:cost_basis_locked_unit_cost] }
+        { cost_basis_locked_qty: qty, cost_basis_locked_unit_cost: cost / qty, cost_basis_locked_at: Time.current }
+      end
+      { cost_basis: blend, cost_basis_source: "manual", cost_basis_locked: true, cost_basis_carried: false, **lock }
     end
 
     # The user's corrections a row holds: a remapped security and a locked

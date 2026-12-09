@@ -563,13 +563,17 @@ class PlaidAccount::Investments::HoldingsProcessorTest < ActiveSupport::TestCase
     a = securities(:aapl)
     link_account_provider!
     process_holdings("a" => [ a, { "quantity" => 10 } ])
-    account.holdings.find_by!(security: a, date: Date.current).set_manual_cost_basis!(42)
+    retired = account.holdings.find_by!(security: a, date: Date.current)
+    retired.set_manual_cost_basis!(42)
+    locked_at = retired.reload.cost_basis_locked_at
 
     process_holdings("a" => [ a, { "quantity" => 12, "institution_price_as_of" => snapshot_date.to_s } ])
 
     holding = account.current_holdings.sole
     assert_equal snapshot_date, holding.date
     assert_equal [ 42, "manual", true ], [ holding.cost_basis.to_i, holding.cost_basis_source, holding.cost_basis_locked ]
+    assert_equal [ false, 10, 42, locked_at ],
+                 [ holding.cost_basis_carried?, holding.cost_basis_locked_qty, holding.cost_basis_locked_unit_cost, holding.cost_basis_locked_at ]
   end
 
   test "a security remapped on a retired row stays remapped on the snapshot row" do
@@ -608,6 +612,100 @@ class PlaidAccount::Investments::HoldingsProcessorTest < ActiveSupport::TestCase
                  [ existing.security_id, existing.qty.to_i, existing.amount.to_i, existing.provider_security_id, existing.security_locked ]
   end
 
+  test "a retired remap keeps its manual lock when the collision has unknown cost" do
+    retired, existing, snapshot_date, msft, chosen = retired_remap_collision
+    retired.set_manual_cost_basis!(42)
+    locked_at = retired.reload.cost_basis_locked_at
+
+    process_holdings("b" => [ msft, { "quantity" => 7, "institution_price_as_of" => snapshot_date.to_s } ])
+
+    assert_equal [ existing.id ], account.holdings.where(date: snapshot_date).pluck(:id)
+    existing.reload
+    assert_equal [ chosen.id, 10, msft.id, true ],
+                 [ existing.security_id, existing.qty, existing.provider_security_id, existing.security_locked ]
+    assert_nil existing.known_cost_basis
+    assert_equal [ "manual", true, false, 5, 42, locked_at ],
+                 [ existing.cost_basis_source, existing.cost_basis_locked?, existing.cost_basis_carried?,
+                   existing.cost_basis_locked_qty, existing.cost_basis_locked_unit_cost, existing.cost_basis_locked_at ]
+    assert_not Holding.exists?(retired.id)
+  end
+
+  test "a retired remap blends known costs without expanding the manual lock" do
+    retired, existing, snapshot_date, msft, _chosen = retired_remap_collision
+    retired.set_manual_cost_basis!(42)
+    locked_at = retired.reload.cost_basis_locked_at
+    existing.update!(cost_basis: 30, cost_basis_source: "calculated")
+
+    process_holdings("b" => [ msft, { "quantity" => 5, "institution_price_as_of" => snapshot_date.to_s } ])
+
+    existing.reload
+    assert_equal 8, existing.qty
+    assert_equal 37.5, existing.known_cost_basis
+    assert_equal [ "manual", true, false, 5, 42, locked_at ],
+                 [ existing.cost_basis_source, existing.cost_basis_locked?, existing.cost_basis_carried?,
+                   existing.cost_basis_locked_qty, existing.cost_basis_locked_unit_cost, existing.cost_basis_locked_at ]
+  end
+
+  test "a retired remap combines two fully covered manual locks" do
+    retired, existing, snapshot_date, msft, _chosen = retired_remap_collision
+    retired.set_manual_cost_basis!(42)
+    existing.set_manual_cost_basis!(30)
+
+    travel 1.minute do
+      process_holdings("b" => [ msft, { "quantity" => 5, "institution_price_as_of" => snapshot_date.to_s } ])
+      existing.reload
+      assert_equal 37.5, existing.known_cost_basis
+      assert_equal [ "manual", true, false, 8, 37.5 ],
+                   [ existing.cost_basis_source, existing.cost_basis_locked?, existing.cost_basis_carried?,
+                     existing.cost_basis_locked_qty, existing.cost_basis_locked_unit_cost ]
+      assert_in_delta Time.current.to_f, existing.cost_basis_locked_at.to_f, 1
+    end
+  end
+
+  test "a smaller retired position does not assign its excess locked units to the collision" do
+    retired, existing, snapshot_date, msft, _chosen = retired_remap_collision
+    retired.set_manual_cost_basis!(42)
+    locked_at = retired.reload.cost_basis_locked_at
+
+    process_holdings("b" => [ msft, { "quantity" => 2, "institution_price_as_of" => snapshot_date.to_s } ])
+
+    existing.reload
+    assert_equal 5, existing.qty
+    assert_nil existing.known_cost_basis
+    assert_equal [ 2, 42, locked_at ], [ existing.cost_basis_locked_qty, existing.cost_basis_locked_unit_cost, existing.cost_basis_locked_at ]
+  end
+
+  test "a retired remap combines independent manual locks without costing new units" do
+    retired, existing, snapshot_date, msft, _chosen = retired_remap_collision
+    retired.set_manual_cost_basis!(42)
+    existing.set_manual_cost_basis!(30)
+
+    process_holdings("b" => [ msft, { "quantity" => 7, "institution_price_as_of" => snapshot_date.to_s } ])
+
+    existing.reload
+    assert_equal 10, existing.qty
+    assert_nil existing.known_cost_basis
+    assert_equal [ "manual", true, false, 8, 37.5 ],
+                 [ existing.cost_basis_source, existing.cost_basis_locked?, existing.cost_basis_carried?,
+                   existing.cost_basis_locked_qty, existing.cost_basis_locked_unit_cost ]
+    assert existing.cost_basis_locked_at.present?
+  end
+
+  test "a carried copy on a retired remap does not replace an independent manual lock" do
+    retired, existing, snapshot_date, msft, _chosen = retired_remap_collision
+    retired.update!(cost_basis: 42, cost_basis_source: "manual", cost_basis_locked: true, cost_basis_carried: true)
+    existing.set_manual_cost_basis!(30)
+    locked_at = existing.reload.cost_basis_locked_at
+
+    process_holdings("b" => [ msft, { "quantity" => 5, "institution_price_as_of" => snapshot_date.to_s } ])
+
+    existing.reload
+    assert_equal 37.5, existing.known_cost_basis
+    assert_equal [ "manual", true, false, 3, 30, locked_at ],
+                 [ existing.cost_basis_source, existing.cost_basis_locked?, existing.cost_basis_carried?,
+                   existing.cost_basis_locked_qty, existing.cost_basis_locked_unit_cost, existing.cost_basis_locked_at ]
+  end
+
   # Another provider's row is that provider's position; a carried remap must
   # not fold Plaid's units into it.
   test "a remap carried onto a date where another provider holds the chosen security leaves that row alone" do
@@ -620,16 +718,39 @@ class PlaidAccount::Investments::HoldingsProcessorTest < ActiveSupport::TestCase
                                                  currency: "USD", account_type: "investment", current_balance: 0)
     other_provider = AccountProvider.create!(account: account, provider: simplefin_account)
     process_holdings("b" => [ msft, { "quantity" => 5 } ])
-    account.holdings.find_by!(security: msft, date: Date.current).remap_security!(chosen)
+    retired = account.holdings.find_by!(security: msft, date: Date.current)
+    retired.remap_security!(chosen)
+    retired.reload.set_manual_cost_basis!(42)
+    locked_at = retired.reload.cost_basis_locked_at
     other = account.holdings.create!(security: chosen, date: snapshot_date, qty: 3, price: 50, amount: 150,
                                      currency: "USD", account_provider_id: other_provider.id)
+    other.set_manual_cost_basis!(30)
+    other_lock = other.reload.cost_basis_locked_at
 
-    process_holdings("b" => [ msft, { "quantity" => 7, "institution_price_as_of" => snapshot_date.to_s } ])
+    assert_difference -> { DebugLogEntry.where(category: "provider_sync", provider_key: "plaid").count }, 1 do
+      process_holdings("b" => [ msft, { "quantity" => 7, "institution_price_as_of" => snapshot_date.to_s } ])
+    end
 
     other.reload
     assert_equal [ 3, 150, false, other_provider.id ], [ other.qty.to_i, other.amount.to_i, other.security_locked, other.account_provider_id ]
     plaid_row = account.holdings.find_by!(date: snapshot_date, account_provider_id: plaid.id)
     assert_equal [ msft.id, 7 ], [ plaid_row.security_id, plaid_row.qty.to_i ]
+    assert_equal [ 3, 30, other_lock ], [ other.cost_basis_locked_qty, other.cost_basis_locked_unit_cost, other.cost_basis_locked_at ]
+    assert_equal [ 5, 42, locked_at ], [ plaid_row.cost_basis_locked_qty, plaid_row.cost_basis_locked_unit_cost, plaid_row.cost_basis_locked_at ]
+
+    diagnostic = DebugLogEntry.where(category: "provider_sync", provider_key: "plaid").sole
+    assert_equal [ "warn", "Account::ProviderImportAdapter", account.family, account, plaid ],
+                 [ diagnostic.level, diagnostic.source, diagnostic.family, diagnostic.account, diagnostic.account_provider ]
+    assert_equal({
+      "retired_holding_id" => retired.id,
+      "target_holding_id" => plaid_row.id,
+      "collision_holding_id" => other.id,
+      "collision_account_provider_id" => other_provider.id,
+      "provider_security_id" => msft.id,
+      "chosen_security_id" => chosen.id,
+      "snapshot_date" => snapshot_date.iso8601,
+      "currency" => "USD"
+    }, diagnostic.metadata)
   end
 
   test "of several retired rows, the latest correction wins" do
@@ -694,6 +815,19 @@ class PlaidAccount::Investments::HoldingsProcessorTest < ActiveSupport::TestCase
     def account
       @plaid_account.current_account
     end
+
+    def retired_remap_collision
+      snapshot_date = Date.current - 1
+      msft = securities(:msft)
+      chosen = Security.create!(ticker: "MSFT2", name: "Chosen", exchange_operating_mic: "XNAS", country_code: "US")
+      link_account_provider!
+      process_holdings("b" => [ msft, { "quantity" => 5 } ])
+      retired = account.holdings.find_by!(security: msft, date: Date.current)
+      retired.remap_security!(chosen)
+      existing = account.holdings.create!(security: chosen, date: snapshot_date, qty: 3, price: 50, amount: 150, currency: "USD")
+      [ retired.reload, existing, snapshot_date, msft, chosen ]
+    end
+
 
     def link_account_provider!
       AccountProvider.create!(account: account, provider: @plaid_account).tap { @plaid_account.reload }

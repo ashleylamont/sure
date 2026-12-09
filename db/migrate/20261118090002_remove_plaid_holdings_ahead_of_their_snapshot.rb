@@ -17,14 +17,15 @@
 # date of that Plaid account's stored payload. That is the set the processor
 # retires at each sync and the readers would otherwise pick. Rows of
 # other providers, and rows with no provider (calculated or manual), are left
-# alone. Running it again removes nothing more.
+# alone. Corrected rows with no earlier target are deferred to the next
+# sync, which imports the new snapshot before moving the user's corrections.
 #
 # Balances and holdings history were computed with the removed rows, so each
-# Plaid item that lost rows is synced again to rebuild them.
+# affected Plaid item is synced again to rebuild them and carry deferred corrections.
 class RemovePlaidHoldingsAheadOfTheirSnapshot < ActiveRecord::Migration[8.1]
-  # Each account's DELETE commits on its own, so row locks are not held for
-  # the whole scan, and the syncs scheduled at the end read committed rows.
-  # Safe to interrupt: a rerun picks up where it stopped.
+  # Each account's correction moves and DELETE commit together, so row locks
+  # are not held for the whole scan and the syncs read committed rows. A rerun
+  # cannot fold the same correction into an existing snapshot row twice.
   disable_ddl_transaction!
 
   # The processor's rule, copied rather than called, so the migration keeps
@@ -64,9 +65,10 @@ class RemovePlaidHoldingsAheadOfTheirSnapshot < ActiveRecord::Migration[8.1]
 
   # In batches, so neither every Plaid payload nor every provider id is held at
   # once; one DELETE per account provider. Returns the ids of the Plaid items
-  # that lost rows.
+  # that lost rows or still need to move a deferred correction.
   def remove_stale_rows(batch_size:)
     item_ids = []
+    Holding.reset_column_information
 
     self.class.plaid_account_payloads
       .joins("JOIN account_providers ON account_providers.provider_id = plaid_accounts.id")
@@ -75,12 +77,17 @@ class RemovePlaidHoldingsAheadOfTheirSnapshot < ActiveRecord::Migration[8.1]
               "account_providers.id AS account_provider_id")
       .find_each(batch_size: batch_size) do |plaid_account|
         cutoff = self.class.snapshot_date(plaid_account.raw_holdings_payload)
-        carry_corrections_back(plaid_account.account_provider_id, cutoff)
+        Holding.transaction do
+          deferred_ids = carry_corrections_back(plaid_account.account_provider_id, cutoff)
+          delete = [ "DELETE FROM holdings WHERE account_provider_id = ? AND date > ?", plaid_account.account_provider_id, cutoff ]
+          if deferred_ids.any?
+            delete[0] += " AND id NOT IN (?)"
+            delete << deferred_ids
+          end
 
-        removed = connection.delete(ActiveRecord::Base.sanitize_sql_array([
-          "DELETE FROM holdings WHERE account_provider_id = ? AND date > ?", plaid_account.account_provider_id, cutoff
-        ]))
-        item_ids << plaid_account.plaid_item_id if removed.positive?
+          removed = connection.delete(ActiveRecord::Base.sanitize_sql_array(delete))
+          item_ids << plaid_account.plaid_item_id if removed.positive? || deferred_ids.any?
+        end
       end
 
     item_ids.uniq
@@ -96,11 +103,13 @@ class RemovePlaidHoldingsAheadOfTheirSnapshot < ActiveRecord::Migration[8.1]
   private
     # A correction the user made on a row about to go moves to the row the
     # next sync carries corrections from, through the same adapter method the
-    # processor uses, so it is not lost with the row.
+    # processor uses, so it is not lost with the row. Without an earlier
+    # target, retain the corrected row until the sync imports a replacement.
     def carry_corrections_back(account_provider_id, cutoff)
       Holding.where(account_provider_id: account_provider_id).where("date > ?", cutoff)
-        .where("security_locked OR cost_basis_locked").order(:date, :id).each do |holding|
-          Account::ProviderImportAdapter.new(holding.account).carry_corrections_back(from: holding, date: cutoff)
+        .where("security_locked OR cost_basis_locked").order(:date, :id).filter_map do |holding|
+          target = Account::ProviderImportAdapter.new(holding.account).carry_corrections_back(from: holding, date: cutoff)
+          holding.id if target.nil?
         end
     end
 
